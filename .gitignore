@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local AI model weights & caches (auto-downloaded on first run)
+models_cache/
+
+# User-processed audio projects & temporary files
+projects/
+_smoketest/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.mp4
+*.mkv
+*.mov
+*.mid
+*.lrc
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

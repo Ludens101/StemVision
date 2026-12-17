@@ -1,0 +1,19 @@
+# Core audio & AI stack (install PyTorch first — see README.md or setup.bat)
+demucs>=4.0.1
+faster-whisper>=1.1.0
+onnxruntime>=1.20.0
+librosa>=0.10.2
+soundfile>=0.12.1
+scipy>=1.13.0
+pretty_midi>=0.2.10
+resampy>=0.4.3
+mir-eval>=0.7
+imageio-ffmpeg>=0.5.1
+
+# Local web server
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+
+# Note: install basic-pitch with --no-deps so it uses ONNX Runtime without TensorFlow:
+#   pip install --no-deps basic-pitch
