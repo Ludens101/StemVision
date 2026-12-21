@@ -66,7 +66,7 @@ select, input[type="search"], textarea {
 }
 input[type="range"] { accent-color: var(--lamp); margin: 0; }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 16px; height: 16px; margin: 0; flex: none; }
-.field { display: grid; gap: 5px; font-size: 13px; }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 13px; }
 .check { display: flex; align-items: center; gap: 9px; min-height: 26px; }
 .inline { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 
@@ -84,7 +84,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .menu[open] > summary { background: var(--deep); }
 .menu-panel {
   position: absolute; z-index: 20; top: calc(100% + 6px); left: 0; width: max-content; min-width: 230px; max-width: 320px;
-  display: grid; gap: 12px; padding: 14px; background: var(--well); color: var(--text);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px; background: var(--well); color: var(--text);
   border: 1px solid var(--edge); border-radius: 6px; box-shadow: 0 10px 28px #0008; color-scheme: dark;
 }
 .menu-panel.right { left: auto; right: 0; }
@@ -228,7 +228,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 /* Dialogs */
 dialog { width: min(560px, calc(100vw - 24px)); max-height: calc(100vh - 24px); padding: 20px; border: 1px solid var(--edge); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 20px 60px #000a; }
 dialog::backdrop { background: #12181cb8; }
-dialog form { display: grid; gap: 16px; }
+dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 dialog h2 { font-size: 22px; }
 .dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .dlg-foot { display: flex; justify-content: flex-end; }

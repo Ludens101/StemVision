@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -452,6 +453,13 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 if __name__ == "__main__":
     import uvicorn
+
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+            sys.exit(
+                f"\n  StemVision cannot start: port {PORT} is already in use, most likely by StemVision itself.\n"
+                "  Close its other window (or press Ctrl+C there), then start it again.\n"
+            )
 
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="info"))
     if "--open" in sys.argv:
