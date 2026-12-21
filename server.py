@@ -3,37 +3,127 @@ StemVision v2 — Local FastAPI Backend Server
 Serves the Studio Web UI and runs 100% local AI models (Demucs + Basic Pitch + Faster-Whisper).
 """
 
+import io
 import json
+import mimetypes
+import os
 import re
 import shutil
+import sys
 import threading
+import time
 import traceback
 import uuid
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-from pipeline import BASE_DIR, analyze_clean_drums, get_hardware_info, run_full_pipeline
+from pipeline import (
+    BASE_DIR,
+    analyze_clean_drums,
+    build_midi,
+    format_lrc,
+    get_hardware_info,
+    retranscribe_project,
+    run_full_pipeline,
+    write_json_atomic,
+    write_midi_files,
+)
 
-PROJECTS_DIR = BASE_DIR / "projects"
+PROJECTS_DIR = Path(os.environ.get("STEMVISION_PROJECTS") or BASE_DIR / "projects")
+PORT = int(os.environ.get("STEMVISION_PORT") or 8000)
 STATIC_DIR = BASE_DIR / "static"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="StemVision v2 Local AI Studio")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Some Windows installs register .js as text/plain, and browsers refuse to run modules served that way
+mimetypes.add_type("text/javascript", ".js")
 
-# In-memory job tracker
+app = FastAPI(title="StemVision v2 Local AI Studio")
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    """
+    There is no login, so only this app's own pages may talk to the API. Without this, any website
+    open in the same browser could read, change or delete the projects.
+    """
+    host = re.sub(r":\d+$", "", request.headers.get("host", ""))
+    origin = request.headers.get("origin")
+    if host not in LOCAL_HOSTS or (origin and urlsplit(origin).netloc != request.headers.get("host")):
+        return JSONResponse({"detail": "Only local access is allowed"}, status_code=403)
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"  # revalidate, so an updated UI is picked up at once
+    return response
+
+
+# In-memory job tracker. Jobs run one at a time: two songs on the GPU together run out of memory.
 JOBS: Dict[str, Dict] = {}
+JOB_QUEUE = ThreadPoolExecutor(max_workers=1)
+PROJECT_LOCK = threading.Lock()  # guards read-modify-write of analysis.json
+
+
+class JobCancelled(Exception):
+    pass
+
+
+def _refuse_if_busy(pid: str):
+    if any(j["project_id"] == pid and j["status"] in ("queued", "running") for j in list(JOBS.values())):
+        raise HTTPException(status_code=409, detail="This project is still being analyzed")
+
+
+def _start_job(
+    job_id: str, project_id: str, kind: str, filename: str, ui_lang: str, message: str,
+    work: Callable[[Callable[[float, str], None]], None],
+    on_failure: Optional[Callable[[], None]] = None,
+):
+    """Queues work(progress). progress(percent, message) raises once the user has cancelled the job."""
+    uk = (ui_lang == "uk")
+    job = JOBS[job_id] = {
+        "job_id": job_id,
+        "project_id": project_id,
+        "kind": kind,
+        "filename": filename,
+        "status": "queued",
+        "progress": 2,
+        "message": message,
+        "created": time.time(),
+        "cancelled": False,
+        "error": None,
+    }
+
+    def _progress(pct: float, msg: str):
+        if job["cancelled"]:
+            raise JobCancelled("Скасовано" if uk else "Cancelled")
+        job["progress"] = round(float(pct), 1)
+        job["message"] = msg
+
+    def _worker():
+        try:
+            _progress(3, "Запуск локального AI-пайплайну..." if uk else "Starting local AI pipeline...")
+            job["status"] = "running"
+            work(_progress)
+            job["progress"] = 100
+            job["status"] = "done"
+        except Exception as e:
+            if not isinstance(e, JobCancelled):
+                traceback.print_exc()
+            if on_failure:
+                on_failure()
+            job["error"] = str(e)
+            job["message"] = f"Помилка: {e}" if uk else f"Error: {e}"
+            job["status"] = "error"
+
+    JOB_QUEUE.submit(_worker)
 
 
 def _safe_id(raw: str) -> str:
@@ -50,10 +140,13 @@ def _safe_stem(raw: str) -> str:
 
 @app.get("/")
 def serve_index():
-    idx = STATIC_DIR / "index.html"
-    if not idx.exists():
-        raise HTTPException(status_code=404, detail="UI not found")
-    return FileResponse(str(idx))
+    return FileResponse(str(STATIC_DIR / "studio" / "index.html"))
+
+
+@app.get("/old")
+def serve_old_ui():
+    """The previous single-file UI, kept as it was."""
+    return FileResponse(str(STATIC_DIR / "index_old.html"))
 
 
 @app.get("/api/system")
@@ -61,30 +154,44 @@ def api_system():
     return get_hardware_info()
 
 
+_SUMMARIES: Dict[str, Tuple[int, Dict]] = {}
+
+
+def _project_summary(meta_file: Path) -> Dict:
+    """analysis.json holds every note of the song, so parse it again only after it changed."""
+    mtime = meta_file.stat().st_mtime_ns
+    cached = _SUMMARIES.get(str(meta_file))
+    if cached and cached[0] == mtime:
+        return cached[1]
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    name = meta_file.parent.name
+    summary = {
+        "id": data.get("id", name),
+        "filename": data.get("filename", name),
+        "created_at": data.get("created_at", ""),
+        "duration": data.get("duration", 0),
+        "bpm": data.get("bpm", 0),
+        "key": data.get("key", ""),
+        "stems": data.get("stems", []),
+        "demucs_model": data.get("demucs_model", ""),
+        "whisper_model": data.get("whisper_model", ""),
+        "elapsed_sec": data.get("elapsed_sec", 0),
+    }
+    _SUMMARIES[str(meta_file)] = (mtime, summary)
+    return summary
+
+
 @app.get("/api/projects")
 def api_list_projects():
     items = []
-    for p in sorted(PROJECTS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-        if not p.is_dir():
+    for meta_file in PROJECTS_DIR.glob("*/analysis.json"):
+        if meta_file.parent.name.startswith("."):
             continue
-        meta_file = p / "analysis.json"
-        if meta_file.exists():
-            try:
-                data = json.loads(meta_file.read_text(encoding="utf-8"))
-                items.append({
-                    "id": data.get("id", p.name),
-                    "filename": data.get("filename", p.name),
-                    "created_at": data.get("created_at", ""),
-                    "duration": data.get("duration", 0),
-                    "bpm": data.get("bpm", 0),
-                    "key": data.get("key", ""),
-                    "stems": data.get("stems", []),
-                    "demucs_model": data.get("demucs_model", ""),
-                    "whisper_model": data.get("whisper_model", ""),
-                    "elapsed_sec": data.get("elapsed_sec", 0),
-                })
-            except Exception:
-                pass
+        try:
+            items.append(_project_summary(meta_file))
+        except Exception as e:
+            print(f"[Skipping unreadable project {meta_file.parent.name}]: {e}")
+    items.sort(key=lambda x: x["created_at"], reverse=True)
     return {"projects": items}
 
 
@@ -103,7 +210,14 @@ def api_delete_project(project_id: str):
     pdir = PROJECTS_DIR / pid
     if not pdir.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    shutil.rmtree(pdir, ignore_errors=True)
+    _refuse_if_busy(pid)
+    # Rename first: Windows refuses that while a file inside is in use, so nothing is half-deleted
+    trash = PROJECTS_DIR / f".deleted-{pid}"
+    try:
+        pdir.rename(trash)
+    except OSError as e:
+        raise HTTPException(status_code=409, detail="A file of this project is in use. Try again in a moment.") from e
+    shutil.rmtree(trash, ignore_errors=True)
     return {"deleted": pid}
 
 
@@ -120,63 +234,96 @@ async def api_analyze(
         demucs_model = "htdemucs_6s"
     if whisper_model not in ("tiny", "base", "small", "medium", "large-v3-turbo"):
         whisper_model = "small"
+    if not re.fullmatch(r"auto|[a-z]{2,3}", language):
+        language = "auto"
 
     job_id = uuid.uuid4().hex[:12]
     pdir = PROJECTS_DIR / job_id
     pdir.mkdir(parents=True, exist_ok=True)
 
     orig_name = file.filename or "audio.mp3"
-    ext = Path(orig_name).suffix.lower() or ".mp3"
+    ext = Path(orig_name).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        ext = ".bin"  # FFmpeg detects the format from the content
     upload_path = pdir / f"upload{ext}"
 
     with open(upload_path, "wb") as f:
         while chunk := await file.read(1024 * 1024):
             f.write(chunk)
 
-    uk = (ui_lang == "uk")
-    JOBS[job_id] = {
-        "job_id": job_id,
-        "status": "running",
-        "progress": 2,
-        "message": (
-            f"Файл «{orig_name}» отримано, запуск локального AI-пайплайну..."
-            if uk else f"Received '{orig_name}', starting local AI pipeline..."
-        ),
-        "project_id": job_id,
-        "error": None,
-    }
-
-    def _worker():
-        def cb(pct: float, msg: str):
-            JOBS[job_id]["progress"] = round(float(pct), 1)
-            JOBS[job_id]["message"] = msg
-
+    def _work(progress):
+        run_full_pipeline(
+            input_path=upload_path,
+            project_dir=pdir,
+            original_filename=orig_name,
+            demucs_model=demucs_model,
+            whisper_model=whisper_model,
+            language=language,
+            use_gpu=use_gpu,
+            progress_cb=progress,
+            ui_lang=ui_lang,
+        )
         try:
-            run_full_pipeline(
-                input_path=upload_path,
-                project_dir=pdir,
-                original_filename=orig_name,
-                demucs_model=demucs_model,
-                whisper_model=whisper_model,
-                language=language,
-                use_gpu=use_gpu,
-                progress_cb=cb,
-                ui_lang=ui_lang,
-            )
-            try:
-                upload_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-            JOBS[job_id]["status"] = "done"
-            JOBS[job_id]["progress"] = 100
-        except Exception as e:
-            traceback.print_exc()
-            JOBS[job_id]["status"] = "error"
-            JOBS[job_id]["error"] = str(e)
-            JOBS[job_id]["message"] = f"Помилка: {e}" if uk else f"Error: {e}"
+            upload_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
-    threading.Thread(target=_worker, daemon=True).start()
+    _start_job(
+        job_id, job_id, "analyze", orig_name, ui_lang,
+        f"Файл «{orig_name}» отримано, очікує в черзі..."
+        if ui_lang == "uk" else f"Received '{orig_name}', waiting in the queue...",
+        _work,
+        on_failure=lambda: shutil.rmtree(pdir, ignore_errors=True),  # unfinished stems would sit on disk unseen
+    )
     return {"job_id": job_id}
+
+
+def _update_project(pdir: Path, changes: Dict) -> Dict:
+    """Merges new analysis results into what is saved now, so edits made meanwhile are kept."""
+    meta_file = pdir / "analysis.json"
+    with PROJECT_LOCK:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        data.update(changes)
+        data["midi_files"] = write_midi_files(pdir, data)
+        write_json_atomic(meta_file, data)
+    return data
+
+
+@app.post("/api/projects/{project_id}/retranscribe")
+def api_retranscribe(project_id: str, ui_lang: str = "en"):
+    pid = _safe_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    meta_file = pdir / "analysis.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    _refuse_if_busy(pid)
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    missing = [s for s in data["stems"] if not (pdir / "stems" / f"{s}.wav").exists()]
+    if missing:
+        raise HTTPException(status_code=409, detail=f"Saved audio is missing: {', '.join(missing)}")
+
+    job_id = uuid.uuid4().hex[:12]
+    _start_job(
+        job_id, pid, "retranscribe", data["filename"], ui_lang,
+        "Очікує в черзі..." if ui_lang == "uk" else "Waiting in the queue...",
+        lambda progress: _update_project(pdir, retranscribe_project(pdir, data, progress, ui_lang)),
+    )
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs")
+def api_list_jobs():
+    """Unfinished jobs, oldest first, so a reloaded page can show them again."""
+    active = [j for j in list(JOBS.values()) if j["status"] in ("queued", "running")]
+    return {"jobs": sorted(active, key=lambda j: j["created"])}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str):
+    job = api_job_status(job_id)
+    if job["status"] in ("queued", "running"):
+        job["cancelled"] = True
+    return job
 
 
 @app.get("/api/jobs/{job_id}")
@@ -187,8 +334,21 @@ def api_job_status(job_id: str):
     return JOBS[jid]
 
 
+class LyricWord(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(ge=0, allow_inf_nan=False)
+    word: str
+
+
+class LyricLine(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(ge=0, allow_inf_nan=False)
+    text: str
+    words: List[LyricWord] = []
+
+
 class LyricsUpdate(BaseModel):
-    lyrics: List[Dict]
+    lyrics: List[LyricLine]
 
 
 @app.post("/api/projects/{project_id}/lyrics")
@@ -198,18 +358,12 @@ def api_update_lyrics(project_id: str, payload: LyricsUpdate):
     meta_file = pdir / "analysis.json"
     if not meta_file.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    data = json.loads(meta_file.read_text(encoding="utf-8"))
-    data["lyrics"] = payload.lyrics
-    meta_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-
-    # Regenerate LRC
-    lrc_lines = []
-    for ln in payload.lyrics:
-        t = float(ln.get("start", 0))
-        mm = int(t // 60)
-        ss = t % 60
-        lrc_lines.append(f"[{mm:02d}:{ss:05.2f}] {ln.get('text', '')}")
-    (pdir / "lyrics.lrc").write_text("\n".join(lrc_lines), encoding="utf-8")
+    lyrics = [ln.model_dump() for ln in payload.lyrics]
+    with PROJECT_LOCK:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        data["lyrics"] = lyrics
+        write_json_atomic(meta_file, data)
+    (pdir / "lyrics.lrc").write_text(format_lrc(lyrics), encoding="utf-8")
     return {"ok": True}
 
 
@@ -221,13 +375,19 @@ def api_reanalyze_drums(project_id: str):
     drums_wav = pdir / "stems" / "drums.wav"
     if not meta_file.exists() or not drums_wav.exists():
         raise HTTPException(status_code=404, detail="Project or drums stem not found")
-    data = json.loads(meta_file.read_text(encoding="utf-8"))
-    drums_hits, bpm, first_beat = analyze_clean_drums(drums_wav, pdir / "midi" / "drums.mid")
-    data["drums"] = drums_hits
-    data["bpm"] = bpm
-    data["first_beat"] = first_beat
-    meta_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    return JSONResponse(data)
+    drums_hits, bpm, first_beat, beats = analyze_clean_drums(drums_wav)
+    return JSONResponse(_update_project(
+        pdir, {"drums": drums_hits, "bpm": bpm, "first_beat": first_beat, "beats": beats}
+    ))
+
+
+def _download_name(pid: str, suffix: str) -> str:
+    """'My Song.mp3' + 'bass.wav' -> 'My Song - bass.wav'"""
+    try:
+        name = Path(_project_summary(PROJECTS_DIR / pid / "analysis.json")["filename"]).stem
+    except Exception:
+        name = pid
+    return f"{re.sub(r'[<>:\"/|?*]+', '_', name)} - {suffix}"
 
 
 @app.get("/api/projects/{project_id}/audio/{stem_name}")
@@ -250,17 +410,32 @@ def api_export_wav(project_id: str, stem_name: str):
     wav = PROJECTS_DIR / pid / "stems" / f"{sname}.wav"
     if not wav.exists():
         raise HTTPException(status_code=404, detail="WAV not found")
-    return FileResponse(str(wav), media_type="audio/wav", filename=f"{pid}_{sname}.wav")
+    return FileResponse(str(wav), media_type="audio/wav", filename=_download_name(pid, f"{sname}.wav"))
 
 
 @app.get("/api/projects/{project_id}/export/midi/{stem_name}")
-def api_export_midi(project_id: str, stem_name: str):
+def api_export_midi(
+    project_id: str,
+    stem_name: str,
+    per_bar: int = Query(4, ge=2, le=7),
+    downbeat: Optional[float] = Query(None, ge=0, allow_inf_nan=False),
+):
+    """Built on request, so the bars match the ones on screen: `downbeat` is the time of any bar line."""
     pid = _safe_id(project_id)
     sname = _safe_stem(stem_name)
-    mid = PROJECTS_DIR / pid / "midi" / f"{sname}.mid"
-    if not mid.exists():
+    meta_file = PROJECTS_DIR / pid / "analysis.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    if sname not in data.get("midi_files", []):
         raise HTTPException(status_code=404, detail="MIDI not found")
-    return FileResponse(str(mid), media_type="audio/midi", filename=f"{pid}_{sname}.mid")
+    buf = io.BytesIO()
+    build_midi(data, sname, per_bar, downbeat).save(file=buf)
+    name = quote(_download_name(pid, f"{sname}.mid"))
+    return Response(
+        buf.getvalue(), media_type="audio/midi",
+        headers={"Content-Disposition": f"attachment; filename*=utf-8''{name}"},
+    )
 
 
 @app.get("/api/projects/{project_id}/export/lrc")
@@ -269,9 +444,24 @@ def api_export_lrc(project_id: str):
     lrc = PROJECTS_DIR / pid / "lyrics.lrc"
     if not lrc.exists():
         raise HTTPException(status_code=404, detail="LRC not found")
-    return FileResponse(str(lrc), media_type="text/plain; charset=utf-8", filename=f"{pid}_lyrics.lrc")
+    return FileResponse(str(lrc), media_type="text/plain; charset=utf-8", filename=_download_name(pid, "lyrics.lrc"))
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="info"))
+    if "--open" in sys.argv:
+
+        def _open_when_ready():
+            for _ in range(240):
+                if server.started:
+                    webbrowser.open(f"http://127.0.0.1:{PORT}")
+                    return
+                time.sleep(0.25)
+
+        threading.Thread(target=_open_when_ready, daemon=True).start()
+    server.run()

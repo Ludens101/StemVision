@@ -1,0 +1,851 @@
+/* StemVision studio: wires the page, the audio engine and the notation together. */
+import { Engine } from './engine.js';
+import { lang, setLang, songLanguages, t, translatePage } from './i18n.js';
+import { NEEDLE, drawLive } from './live.js';
+import { DRUMS, Grid, Key, PARTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize } from './music.js';
+import { buildScore } from './score.js';
+
+const $ = (id) => document.getElementById(id);
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'data') Object.assign(el.dataset, v);
+    else if (k in el) el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...children.filter((c) => c != null));
+  return el;
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const clockExact = (s) => { const c = Math.round(s * 100); return `${Math.floor(c / 6000)}:${String(Math.floor(c / 100) % 60).padStart(2, '0')}.${String(c % 100).padStart(2, '0')}`; };
+const songName = (file) => {
+  const name = file.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  return (name.includes(' ') ? name : name.replace(/-/g, ' ').trim()) || file; // "my-song-name" was made for a web address
+};
+const PART_ORDER = ['vocals', 'guitar', 'bass', 'drums', 'piano', 'other'];
+const LIVE = ['roll', 'tab', 'staff', 'grid'];
+const modesOf = (part) => ({ vocals: ['lyrics', 'roll', 'staff'], drums: ['grid', 'staff'], guitar: ['tab', 'staff', 'roll'], bass: ['tab', 'staff', 'roll'] }[part] || ['roll', 'staff']).concat('score', 'list');
+
+// ---------------------------------------------------------------- state
+
+const PREFS = 'stemvision_studio';
+const prefs = {
+  countIn: false, zoom: 6, labels: true, merge: true, snap: true, dark: false, perLine: 0, scoreKind: 'both', volume: 1,
+  modes: {}, tuning: { guitar: 'auto', bass: 'auto' }, position: { guitar: 'auto', bass: 'auto' }, songs: {},
+  ...JSON.parse(localStorage.getItem(PREFS) || '{}'),
+};
+const savePrefs = () => localStorage.setItem(PREFS, JSON.stringify(prefs));
+
+let project = null, parts = [], part = 'vocals';
+let grid, key, phrases = [], cache = {}, theme = null;
+let mix = {}, loop = null, loopOn = false, lastTime = 0;
+let score = null, drawn = {}; // `drawn` remembers what is on screen, so unchanged things are not touched each frame
+
+const engine = new Engine({ onEnded: () => { refreshPlay(); invalidate(); }, onPeaks: (peaks) => { if (engine.playing) showPeaks(peaks); } });
+const mode = () => { const m = modesOf(part); return m.includes(prefs.modes[part]) ? prefs.modes[part] : m[0]; };
+
+async function api(path, options) {
+  const res = await fetch(path, options);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(typeof body.detail === 'string' ? body.detail : `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+let toastTimer;
+function toast(text, action, onAction) {
+  $('toast').replaceChildren(h('span', {}, text), ...(action ? [h('button', { className: 'btn lit', onclick: () => { $('toast').replaceChildren(); onAction(); } }, action)] : []));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').replaceChildren(), action ? 15000 : 5000);
+}
+
+// ---------------------------------------------------------------- opening a song
+
+async function openProject(id) {
+  let next;
+  try { next = await api(`/api/projects/${id}`); } catch (err) { toast(t('error', { msg: err.message })); return; }
+  engine.pause();
+  project = next;
+  history.replaceState(null, '', `#${id}`);
+  parts = PART_ORDER.filter((p) => project.stems.includes(p));
+  if (!parts.includes(part)) part = parts[0];
+  mix = Object.fromEntries(parts.map((p) => [p, { volume: 1, mute: false, solo: false }]));
+  loop = null; loopOn = false; lastTime = 0;
+  $('empty').hidden = true; $('studio').hidden = false;
+  $('songTitle').textContent = document.title = songName(project.filename);
+  $('songTitle').title = project.filename;
+  $('total').textContent = clock(project.duration);
+  readSong();
+  buildMixer();
+  applyMix();
+  showLoop();
+  showPart();
+
+  $('play').disabled = true;
+  const status = (n, total) => { $('barNow').textContent = ''; $('total').textContent = t('loading', { n, total }); };
+  status(0, parts.length);
+  try {
+    await engine.load(project, status);
+  } catch (err) {
+    if (err.name !== 'AbortError') toast(t('loadFailed', { msg: err.message }));
+    return;
+  }
+  $('total').textContent = clock(project.duration);
+  $('play').disabled = false;
+  drawn = {};
+  invalidate();
+}
+
+/** Everything derived from the analysis: call again when the analysis or the bar settings change. */
+function readSong() {
+  grid = new Grid(project, prefs.songs[project.id]);
+  key = new Key(project.key);
+  phrases = lyricPhrases(project.lyrics);
+  cache = {};
+  engine.setBeats(grid.beats.map((time, i) => ({ time, accent: i % grid.perBar === 0 })), grid.perBar);
+  $('songFacts').textContent = [key.name, `${project.bpm} BPM`].filter(Boolean).join(' · ');
+  drawn = {};
+}
+
+const cached = (name, make) => (cache[name] ??= make());
+const beatSec = () => 60 / (project.bpm > 40 ? project.bpm : 120);
+const notesOf = (p) => cached(`notes ${p}`, () => {
+  const raw = project.notes?.[p] || [];
+  return prefs.merge ? mergeRepeats(raw, beatSec()) : raw;
+});
+const quantOf = (p) => cached(`quant ${p}`, () => (p === 'drums'
+  ? DRUMS.flatMap((piece) => (project.drums?.[piece] || []).map((time) => {
+    const q0 = Math.max(0, Math.round(grid.beatAt(time) * 4));
+    return { piece, start: time, q0, q1: q0 + 1 };
+  }))
+  : quantize(notesOf(p), grid, false)));
+const autoTuning = (p) => cached(`auto ${p}`, () => detectTuning(p, notesOf(p)));
+const tuningOf = (p) => TUNINGS[p][TUNINGS[p][prefs.tuning[p]] ? prefs.tuning[p] : autoTuning(p)];
+const tabOf = (p) => cached(`tab ${p}`, () => fingering(quantize(notesOf(p), grid, prefs.snap), tuningOf(p), prefs.position[p]));
+const drumsOf = () => cached('drums', () => Object.fromEntries(DRUMS.map((d) => [d, project.drums?.[d] || []])));
+/** Keys shown on the piano roll: fixed for the whole song, so the picture never jumps. */
+const rangeOf = (p) => cached(`range ${p}`, () => {
+  const m = notesOf(p).map((n) => n.midi).sort((a, b) => a - b);
+  if (!m.length) return [48, 72];
+  let lo = m[Math.floor(m.length * 0.005)] - 1, hi = m[Math.ceil(m.length * 0.995) - 1] + 1;
+  while (hi - lo < 16) { lo--; hi++; }
+  return [lo, hi];
+});
+
+// ---------------------------------------------------------------- the sheet
+
+function showPart() {
+  const m = mode(), live = LIVE.includes(m), fretted = !!PARTS[part].fretted;
+  $('parts').replaceChildren(...parts.map((p) => h('button', {
+    role: 'tab', 'aria-selected': String(p === part), tabIndex: p === part ? 0 : -1, data: { part: p }, onclick: () => selectPart(p),
+  }, t(p))));
+  $('paper').dataset.part = part;
+  $('modes').replaceChildren(...modesOf(part).map((id) => h('button', {
+    'aria-pressed': String(id === m), onclick: () => { prefs.modes[part] = id; savePrefs(); showPart(); },
+  }, t(`m_${id}`))));
+
+  $('fretTools').hidden = !fretted;
+  if (fretted) {
+    $('tuningSel').replaceChildren(
+      h('option', { value: 'auto' }, t('auto', { name: TUNINGS[part][autoTuning(part)].label })),
+      ...Object.entries(TUNINGS[part]).map(([id, v]) => h('option', { value: id }, v.label)));
+    $('tuningSel').value = prefs.tuning[part];
+    $('positionSel').replaceChildren(...[['auto', 'posAuto'], ['low', 'posLow'], ['mid', 'posMid']].map(([v, k]) => h('option', { value: v }, t(k))));
+    $('positionSel').value = prefs.position[part];
+  }
+  $('updateBtn').hidden = !grid.approximate;
+  $('editLyricsBtn').hidden = part !== 'vocals';
+  $('printBtn').hidden = m !== 'score';
+  for (const el of $('viewMenu').querySelectorAll('[data-for]')) {
+    el.hidden = !el.dataset.for.split(' ').every((c) => ({ live, score: m === 'score', fretted }[c]));
+  }
+  const file = `/api/projects/${project.id}/export`, name = { part: t(part) };
+  $('exports').replaceChildren(
+    h('a', { className: 'btn', href: `${file}/wav/${part}`, download: '' }, t('exWav', name)),
+    project.midi_files?.includes(part) ? h('a', { className: 'btn', href: `${file}/midi/${part}?per_bar=${grid.perBar}&downbeat=${grid.beats.find((b, i) => b >= 0 && i % grid.perBar === 0).toFixed(3)}`, download: '' }, t('exMidi', name)) : null,
+    project.lyrics?.length ? h('a', { className: 'btn', href: `${file}/lrc`, download: '' }, t('exLrc')) : null);
+  for (const lane of $('stems').children) lane.classList.toggle('open', lane.dataset.part === part);
+
+  $('live').hidden = !live; $('score').hidden = m !== 'score'; $('list').hidden = m !== 'list'; $('lyrics').hidden = m !== 'lyrics';
+  $('page').classList.toggle('scrolls', !live);
+  $('page').scrollTop = 0;
+  score = null;
+  let empty = '';
+  if (m === 'lyrics') { if (!phrases.length) empty = t(project.warnings?.includes('lyrics_failed') ? 'lyricsFailed' : 'noLyrics'); showLyrics(); }
+  else if (!quantOf(part).length) empty = t('noNotes');
+  if (m === 'score') showScore();
+  if (m === 'list') showList();
+  $('nothing').textContent = empty;
+  if (live && empty) $('live').hidden = true;
+  drawn = {};
+  invalidate();
+}
+function selectPart(p) { part = p; showPart(); }
+
+function readTheme() {
+  const css = getComputedStyle($('paper')), v = (n) => css.getPropertyValue(`--${n}`).trim();
+  theme = { paper: v('page'), ink: v('ink'), soft: v('soft'), line: v('line'), faint: v('faint'), needle: v('needle'), stems: Object.fromEntries(PART_ORDER.map((p) => [p, v(p)])) };
+}
+
+function liveScene() {
+  const m = mode();
+  return cached(`scene ${part} ${m}`, () => ({
+    mode: m, part, grid, key, labels: prefs.labels,
+    notes: part === 'drums' ? [] : notesOf(part),
+    tab: m === 'tab' ? tabOf(part) : null, tuning: m === 'tab' ? tuningOf(part) : null,
+    range: m === 'roll' ? rangeOf(part) : null, drums: drumsOf(),
+    drumNames: Object.fromEntries(DRUMS.map((d) => [d, t(`d_${d}`)])),
+    chords: project.chords || [], phrases,
+  }));
+}
+
+function showLyrics() {
+  $('lyrics').replaceChildren(...phrases.map((p) => h('p', {}, ...p.words.flatMap((w) => [
+    h('span', { onclick: () => seek(w.start) }, w.word), ' ',
+  ]))));
+}
+
+const scoreWidth = () => clamp($('page').clientWidth, 400, 1120);
+function showScore() {
+  const fretted = !!PARTS[part].fretted, kind = fretted ? prefs.scoreKind : 'staff';
+  const tab = fretted ? tabOf(part) : null;
+  score = buildScore({
+    width: scoreWidth(), part, grid, key, notes: quantOf(part), tab, tuning: fretted ? tuningOf(part) : null,
+    staff: kind !== 'tab', showTab: kind !== 'staff', labels: prefs.labels, perLine: prefs.perLine,
+    chords: project.chords || [], words: part === 'vocals' && phrases.length ? phrases.flatMap((p) => p.words) : null,
+  });
+  const cursor = h('div', { className: 'cursor' });
+  score.cursor = cursor;
+  score.elements = score.systems.map((s) => {
+    const el = h('div', { className: 'system' });
+    el.innerHTML = s.svg; // built and escaped by score.js
+    el.onclick = (e) => {
+      const box = el.getBoundingClientRect(), x = ((e.clientX - box.left) / box.width) * score.width - s.x0;
+      const bar = clamp(Math.floor(x / s.barW), 0, score.perLine - 1);
+      seek(grid.timeAt((s.bar + bar + clamp((x - bar * s.barW - s.pad) / (s.barW - s.pad - 4), 0, 0.99)) * grid.perBar));
+    };
+    return el;
+  });
+  $('score').replaceChildren(
+    h('header', {}, h('h2', {}, songName(project.filename)), h('span', {}, [t(part), key.name, `${project.bpm} BPM`, fretted ? tuningOf(part).label : ''].filter(Boolean).join(' · '))),
+    ...score.elements);
+}
+
+function showList() {
+  const place = (time) => { const b = Math.max(0, grid.beatAt(time) + 0.02); return `${Math.floor(b / grid.perBar) + 1}.${Math.floor(b % grid.perBar) + 1}`; };
+  const fretted = !!PARTS[part].fretted;
+  const rows = part === 'drums'
+    ? quantOf('drums').slice().sort((a, b) => a.start - b.start).map((n) => [n.start, t(`d_${n.piece}`)])
+    : (fretted ? tabOf(part) : notesOf(part)).map((n) => [n.start, key.note(n.midi), `${(n.end - n.start).toFixed(2)} ${t('sec')}`, ...(fretted ? [tuningOf(part).names[n.s], n.f] : [])]);
+  const heads = ['c_bar', 'c_time', ...(part === 'drums' ? ['c_hit'] : ['c_note', 'c_length', ...(fretted ? ['c_string', 'c_fret'] : [])])];
+  $('list').replaceChildren(...(rows.length ? [h('table', {},
+    h('thead', {}, h('tr', {}, ...heads.map((k) => h('th', { scope: 'col' }, t(k))))),
+    h('tbody', { onclick: (e) => { const row = e.target.closest('tr'); if (row) seek(Number(row.dataset.time)); } },
+      ...rows.map(([time, name, ...rest]) => h('tr', { data: { time } },
+        h('td', {}, place(time)), h('td', {}, clockExact(time)), h('td', {}, h('b', {}, name)), ...rest.map((x) => h('td', {}, String(x)))))))] : []));
+}
+
+// ---------------------------------------------------------------- mixer
+
+function buildMixer() {
+  $('stems').replaceChildren(...parts.map((p) => {
+    const m = mix[p], label = { part: t(p) };
+    const toggle = (k, letter) => h('button', {
+      className: `ms ${k}`, title: t(k, label), 'aria-label': t(k, label), 'aria-pressed': String(m[k]), onclick: () => { m[k] = !m[k]; applyMix(); },
+    }, letter);
+    return h('div', { className: 'lane', data: { part: p } },
+      h('div', { className: 'strip' },
+        h('button', { className: 'name', onclick: () => selectPart(p) }, h('span', {}, t(p)), h('i')),
+        toggle('mute', 'M'), toggle('solo', 'S'),
+        h('input', { type: 'range', min: 0, max: 150, value: m.volume * 100, 'aria-label': t('volumeOf', label), oninput: (e) => { m.volume = e.target.value / 100; applyMix(); } }),
+        h('div', { className: 'meter' }, h('div'))),
+      h('div', { className: 'wave', onclick: (e) => seek(timeAtX(e)) }, h('canvas')));
+  }));
+  drawRuler();
+  drawWaves();
+}
+const laneOf = (p) => $('stems').querySelector(`[data-part="${p}"]`);
+
+function applyMix() {
+  const anySolo = parts.some((p) => mix[p].solo);
+  for (const p of parts) {
+    const m = mix[p], on = !m.mute && (!anySolo || m.solo), lane = laneOf(p);
+    engine.setGain(p, on ? m.volume : 0);
+    lane.classList.toggle('off', !on);
+    lane.querySelector('.mute').setAttribute('aria-pressed', m.mute);
+    lane.querySelector('.solo').setAttribute('aria-pressed', m.solo);
+  }
+}
+
+function showPeaks(peaks) {
+  for (const p of parts) {
+    const bar = laneOf(p)?.querySelector('.meter div');
+    if (bar) bar.style.transform = `scaleY(${clamp(1 + Math.log10((peaks[p] || 0) + 1e-6) / 2.2, 0, 1)})`;
+  }
+}
+
+function drawWaves() {
+  const dpr = window.devicePixelRatio || 1;
+  for (const lane of $('stems').children) {
+    const cv = lane.querySelector('canvas'), peaks = project.waveforms?.[lane.dataset.part] || [];
+    const W = (cv.width = Math.round(cv.clientWidth * dpr)), H = (cv.height = Math.round(cv.clientHeight * dpr));
+    if (!W || !peaks.length) continue;
+    const ctx = cv.getContext('2d'), w = W / peaks.length;
+    ctx.fillStyle = getComputedStyle(lane).getPropertyValue('--stem');
+    // Square root keeps quiet parts visible next to loud ones
+    peaks.forEach((v, i) => { const y = Math.max(dpr / 2, Math.sqrt(v) * H * 0.46); ctx.fillRect(i * w, H / 2 - y, Math.max(1, w - 0.4), y * 2); });
+  }
+}
+
+function drawRuler() {
+  const every = [1, 2, 4, 8, 16, 32].find((n) => $('ruler').clientWidth / (grid.bars / n) > 34) || 32;
+  const marks = [];
+  for (let b = 0; b < grid.bars; b += every) {
+    const time = grid.barTime(b);
+    if (time >= 0 && time < project.duration) marks.push(h('span', { style: `left:${(time / project.duration) * 100}%` }, String(b + 1)));
+  }
+  $('ruler').replaceChildren(...marks);
+}
+
+function timeAtX(e) {
+  const box = $('overlay').getBoundingClientRect();
+  return clamp((e.clientX - box.left) / box.width, 0, 1) * project.duration;
+}
+
+// Drag across the bar numbers to loop those bars; a plain click just jumps there
+$('ruler').onpointerdown = (e) => {
+  if (e.button) return;
+  const from = timeAtX(e), x0 = e.clientX, el = $('ruler');
+  let dragged = false;
+  el.setPointerCapture(e.pointerId);
+  el.onpointermove = (ev) => {
+    if (!dragged && Math.abs(ev.clientX - x0) < 5) return;
+    dragged = true;
+    const to = timeAtX(ev), a = grid.barAt(Math.min(from, to)), b = grid.barAt(Math.max(from, to)) + 1;
+    setLoop({ a: Math.max(0, grid.barTime(a)), b: Math.min(project.duration, grid.barTime(b)) }, true);
+  };
+  el.onpointerup = el.onpointercancel = (ev) => {
+    el.onpointermove = el.onpointerup = el.onpointercancel = null;
+    if (!dragged && ev.type === 'pointerup') seek(from);
+    else if (dragged && (engine.time() < loop.a || engine.time() >= loop.b)) seek(loop.a);
+  };
+};
+
+// ---------------------------------------------------------------- transport
+
+function refreshPlay() {
+  $('play').classList.toggle('playing', engine.playing);
+  $('play').title = t(engine.playing ? 'pause' : 'play');
+  $('play').setAttribute('aria-label', $('play').title);
+  if (!engine.playing) showPeaks({});
+}
+function togglePlay() {
+  if (!project || $('play').disabled) return;
+  if (engine.playing) engine.pause();
+  else engine.play().catch((err) => { engine.playing = false; refreshPlay(); toast(t('error', { msg: err.message })); });
+  refreshPlay();
+  invalidate();
+}
+function seek(time) {
+  if (!project) return;
+  engine.seek(time);
+  invalidate();
+}
+function stepBar(dir) {
+  const now = engine.time(), beat = grid.beatAt(now) / grid.perBar;
+  // Shortly after a bar line, "previous" means the bar before, not the same bar again
+  const bar = dir > 0 ? Math.floor(beat + 0.02) + 1 : Math.ceil(beat - 0.3) - 1;
+  seek(Math.max(0, grid.barTime(clamp(bar, 0, grid.bars - 1))));
+}
+function setSpeed(v) {
+  engine.setSpeed(clamp(Math.round(v * 20) / 20, 0.3, 1.5));
+  $('speed').textContent = `${Math.round(engine.speed * 100)}%`;
+  $('speed').setAttribute('aria-pressed', engine.speed !== 1);
+}
+
+function setLoop(next, on) {
+  loop = next; loopOn = !!next && on;
+  engine.setLoop(loopOn ? loop : null);
+  showLoop();
+}
+function showLoop() {
+  const area = $('loopArea');
+  area.hidden = !loop;
+  $('loopOn').setAttribute('aria-pressed', loopOn);
+  $('loopOn').disabled = $('loopClear').disabled = !loop;
+  $('loopCap').textContent = t('loop');
+  if (!loop) return;
+  area.classList.toggle('idle', !loopOn);
+  area.style.left = `${(loop.a / project.duration) * 100}%`;
+  area.style.width = `${((loop.b - loop.a) / project.duration) * 100}%`;
+  const a = grid.barAt(loop.a + 0.05) + 1, b = grid.barAt(loop.b - 0.05) + 1;
+  $('loopCap').textContent = a === b ? t('loopBar', { a }) : t('loopBars', { a, b });
+}
+/** Loop edges land on the nearest beat, so the loop keeps time. */
+function loopEdge(edge) {
+  if (!project) return;
+  const time = clamp(grid.timeAt(Math.round(grid.beatAt(engine.time()))), 0, project.duration);
+  const bar = grid.perBar * beatSec();
+  const next = edge === 'a' ? { a: time, b: loop && loop.b > time + 0.2 ? loop.b : Math.min(project.duration, time + bar) }
+    : { a: loop && loop.a < time - 0.2 ? loop.a : Math.max(0, time - bar), b: time };
+  if (next.b - next.a > 0.2) setLoop(next, true);
+}
+function setCountIn(on) { prefs.countIn = on; savePrefs(); engine.setCountIn(on); $('countIn').setAttribute('aria-pressed', on); }
+function setClick(on) { engine.setClick(on); $('click').setAttribute('aria-pressed', on); }
+
+// ---------------------------------------------------------------- drawing each frame
+
+let frame = 0;
+function invalidate() { if (!frame) frame = requestAnimationFrame(render); }
+
+/** Writes to the page only when the value changed since the last frame. */
+function put(id, value, write) { if (drawn[id] !== value) { drawn[id] = value; write(value); } }
+
+function render() {
+  frame = 0;
+  if (!project) return;
+  const now = engine.time();
+  $('played').style.transform = `translateX(${(now / project.duration) * $('overlay').clientWidth}px)`;
+  put('now', clock(now), (v) => { $('now').textContent = v; });
+  if (engine.ready) {
+    const beat = Math.max(0, grid.beatAt(now) + 0.01);
+    put('bar', engine.counted !== null ? t('counting', { n: Math.max(1, engine.counted) }) : `${t('bar', { n: Math.floor(beat / grid.perBar) + 1 })}.${Math.floor(beat % grid.perBar) + 1}`, (v) => { $('barNow').textContent = v; });
+  }
+
+  const chords = project.chords || [];
+  const ci = chords.findIndex((c) => now >= c.start && now < c.end);
+  const current = ci >= 0 ? key.chord(chords[ci].chord) : '';
+  const upcoming = chords.find((c) => c.start > now && key.chord(c.chord) && key.chord(c.chord) !== current);
+  put('chord', current, (v) => { $('chordNow').textContent = v || '–'; });
+  put('next', upcoming ? key.chord(upcoming.chord) : '–', (v) => { $('chordNext').textContent = v; });
+  for (const p of parts) {
+    if (p === 'drums') continue;
+    const names = notesOf(p).filter((n) => now >= n.start && now <= n.end).slice(0, 3).map((n) => key.note(n.midi)).join(' ');
+    put(`note ${p}`, names, (v) => { laneOf(p).querySelector('i').textContent = v; });
+  }
+
+  const m = mode();
+  if (LIVE.includes(m) && !$('live').hidden) {
+    if (!theme) readTheme();
+    drawLive($('live'), liveScene(), now, prefs.zoom, { ...theme, stem: theme.stems[part] });
+  } else if (m === 'lyrics') followLyrics(now);
+  else if (m === 'score' && score?.systems.length) followScore(now);
+
+  lastTime = now;
+  if (engine.playing) invalidate();
+}
+
+let handsOff = 0; // do not pull the page back while someone is scrolling it themselves
+for (const type of ['wheel', 'touchmove', 'pointerdown']) $('page').addEventListener(type, () => { handsOff = performance.now() + 4000; }, { passive: true });
+function follow(el) {
+  if (!engine.playing && Math.abs(engine.time() - lastTime) < 0.01) return;
+  if (performance.now() < handsOff) return;
+  const page = $('page'), box = el.getBoundingClientRect(), view = page.getBoundingClientRect();
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  page.scrollTo({ top: page.scrollTop + box.top - view.top - view.height * 0.22, behavior: calm ? 'auto' : 'smooth' });
+}
+
+function followLyrics(now) {
+  let i = phrases.findLastIndex((p) => now >= p.start - 0.15);
+  if (i >= 0 && now > phrases[i].end + 2.5) i = -1;
+  const lines = $('lyrics').children;
+  put('line', i, () => {
+    for (const el of $('lyrics').querySelectorAll('.on')) el.classList.remove('on');
+    if (i >= 0) { lines[i].classList.add('on'); follow(lines[i]); }
+  });
+  if (i < 0) return;
+  const words = phrases[i].words, w = words.findLastIndex((x) => now >= x.start - 0.04);
+  put('word', `${i} ${w} ${now > words[w]?.end + 0.1}`, () => {
+    [...lines[i].children].forEach((el, j) => { el.className = j < w ? 'sung' : j === w ? (now <= words[w].end + 0.1 ? 'now' : 'sung') : ''; });
+  });
+}
+
+function followScore(now) {
+  const beat = Math.max(0, grid.beatAt(now)), bar = Math.floor(beat / grid.perBar);
+  const i = clamp(Math.floor(bar / score.perLine), 0, score.systems.length - 1), s = score.systems[i];
+  put('system', i, () => { score.elements[i].append(score.cursor); follow(score.elements[i]); });
+  const x = s.x0 + (bar - s.bar) * s.barW + s.pad + (beat / grid.perBar - bar) * (s.barW - s.pad - 4);
+  score.cursor.style.left = `${clamp((x / score.width) * 100, 0, 100)}%`;
+}
+
+// ---------------------------------------------------------------- library
+
+let songs = [];
+async function loadSongs() {
+  songs = (await api('/api/projects')).projects;
+  showSongs();
+  return songs;
+}
+function showSongs() {
+  const q = $('search').value.trim().toLowerCase();
+  const found = songs.filter((s) => songName(s.filename).toLowerCase().includes(q));
+  $('songs').replaceChildren(...found.map((s) => {
+    const actions = h('div', { className: 'row' });
+    const idle = () => actions.replaceChildren(h('button', { className: 'btn', 'aria-label': `${t('del')}: ${songName(s.filename)}`, onclick: ask }, t('del')));
+    const ask = () => {
+      const keep = h('button', { className: 'btn', onclick: idle }, t('keep'));
+      actions.replaceChildren(h('button', { className: 'btn danger', onclick: () => deleteSong(s.id) }, t('delSure')), keep);
+      keep.focus();
+    };
+    idle();
+    return h('div', { className: `song-row${s.id === project?.id ? ' current' : ''}` },
+      h('button', { className: 'open', title: s.filename, onclick: () => { $('libraryDlg').close(); openProject(s.id); } },
+        h('strong', {}, songName(s.filename)),
+        h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name].filter(Boolean).join(' · '))),
+      actions);
+  }));
+  if (!found.length) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
+}
+async function deleteSong(id) {
+  try {
+    await api(`/api/projects/${id}`, { method: 'DELETE' });
+    delete prefs.songs[id]; savePrefs();
+    if (project?.id === id) closeProject();
+    await loadSongs();
+    toast(t('deleted'));
+  } catch (err) { toast(t('error', { msg: err.message })); showSongs(); }
+}
+function closeProject() {
+  engine.pause();
+  engine.abort?.abort();
+  project = null;
+  history.replaceState(null, '', location.pathname);
+  $('songTitle').textContent = document.title = 'StemVision'; $('songFacts').textContent = '';
+  $('studio').hidden = true; $('empty').hidden = false;
+}
+async function openLibrary() {
+  $('search').value = '';
+  $('libraryDlg').showModal();
+  try { await loadSongs(); } catch { toast(t('offline')); }
+}
+
+// ---------------------------------------------------------------- adding a song
+
+const jobs = new Map(); // id -> { name, message, progress, failed, el }
+let file = null;
+function chooseFile(f) { file = f || null; $('fileName').textContent = file ? file.name : t('pickFile'); $('startBtn').disabled = !file; }
+function openNew(f) { chooseFile(f); $('file').value = ''; if (!$('newDlg').open) $('newDlg').showModal(); }
+
+function showJob(id, change) {
+  const job = jobs.get(id);
+  if (!job) return;
+  Object.assign(job, change);
+  if (!job.el) {
+    job.text = h('span'); job.button = h('button', { className: 'btn' });
+    job.el = h('div', { className: 'job' }, h('strong', {}, songName(job.name)), job.text, job.button);
+    $('jobs').append(job.el);
+  }
+  job.el.classList.toggle('failed', !!job.failed);
+  job.el.style.setProperty('--done', `${job.progress || 0}%`);
+  job.text.textContent = job.message;
+  job.button.textContent = t(job.failed ? 'dismiss' : job.cancelling ? 'cancelling' : 'cancelJob');
+  job.button.disabled = !!job.cancelling && !job.failed;
+  job.button.onclick = () => (job.failed ? dropJob(id) : job.cancel());
+}
+function dropJob(id) { jobs.get(id)?.el?.remove(); jobs.delete(id); }
+
+function analyze(f) {
+  const id = `upload-${Date.now()}`, form = new FormData(), xhr = new XMLHttpRequest();
+  const options = {
+    demucs_model: $('newForm').elements.demucs.value, whisper_model: $('whisper').value, language: $('sungIn').value,
+    use_gpu: $('gpu').checked && !$('gpu').disabled, ui_lang: lang,
+  };
+  for (const [k, v] of Object.entries(options)) form.append(k, v);
+  form.append('file', f);
+  jobs.set(id, { name: f.name, cancel: () => { xhr.abort(); dropJob(id); } });
+  showJob(id, { message: t('uploading', { n: 0 }), progress: 0 });
+  xhr.upload.onprogress = (e) => showJob(id, { message: t('uploading', { n: Math.round((e.loaded / e.total) * 100) }) });
+  xhr.onerror = () => showJob(id, { failed: true, message: t('offline') });
+  xhr.onload = () => {
+    if (xhr.status !== 200) { showJob(id, { failed: true, message: t('failed', { msg: `HTTP ${xhr.status}` }) }); return; }
+    dropJob(id);
+    trackJob({ job_id: JSON.parse(xhr.responseText).job_id, filename: f.name });
+  };
+  xhr.open('POST', '/api/analyze');
+  xhr.send(form);
+}
+
+function trackJob({ job_id: id, filename: name, kind, project_id }) {
+  jobs.set(id, {
+    name, projectId: project_id,
+    cancel: () => { showJob(id, { cancelling: true }); api(`/api/jobs/${id}/cancel`, { method: 'POST' }).catch(() => showJob(id, { cancelling: false })); },
+  });
+  showJob(id, { message: '', progress: 2 });
+  const poll = async () => {
+    let job;
+    try {
+      const res = await fetch(`/api/jobs/${id}`);
+      if (res.status === 404) { showJob(id, { failed: true, message: t('lost') }); return; }
+      job = await res.json();
+    } catch { showJob(id, { message: t('offline') }); setTimeout(poll, 3000); return; }
+    if (job.status === 'done') {
+      dropJob(id);
+      loadSongs().catch(() => {});
+      if (kind === 'retranscribe') updated(project_id, name);
+      else if (!project || !engine.playing) openProject(id);
+      else toast(t('ready', { name: songName(name) }), t('open'), () => openProject(id));
+    } else if (job.status === 'error') {
+      if (job.cancelled) dropJob(id); else showJob(id, { failed: true, message: t('failed', { msg: job.error }) });
+    } else { showJob(id, { message: job.message, progress: job.progress }); setTimeout(poll, 700); }
+  };
+  poll();
+}
+
+// ---------------------------------------------------------------- lyrics editor
+
+/** Reads "1:05.30 words" rows. Keeps word timing wherever the words did not change. */
+function parseLyrics(text) {
+  const old = [...(project.lyrics || [])], lines = [];
+  text.split('\n').forEach((raw, i) => {
+    if (!raw.trim()) return;
+    const m = /^\s*(\d+):(\d{1,2}(?:[.,]\d+)?)\s+(.*\S)\s*$/.exec(raw);
+    if (!m) throw Object.assign(new Error(), { row: i + 1 });
+    lines.push({ start: Number(m[1]) * 60 + Number(m[2].replace(',', '.')), text: m[3] });
+  });
+  lines.sort((a, b) => a.start - b.start);
+  return lines.map((line, i) => {
+    const at = old.findIndex((o) => Math.abs(o.start - line.start) < 0.006);
+    const was = at >= 0 ? old[at] : old.find((o) => o.text === line.text);
+    if (was && at >= 0 && was.text === line.text) return was;
+    const words = line.text.split(/\s+/), shift = was ? line.start - was.start : 0;
+    const limit = Math.min(lines[i + 1]?.start ?? Infinity, project.duration);
+    if (was?.words?.length === words.length) {
+      return { ...line, end: was.end + shift, words: was.words.map((w, j) => ({ word: words[j], start: w.start + shift, end: w.end + shift })) };
+    }
+    const end = Math.max(line.start + 0.2, Math.min(limit, was ? was.end + shift : line.start + words.length * 0.45));
+    const letters = words.reduce((n, w) => n + w.length + 1, 0);
+    let pos = line.start;
+    return { ...line, end, words: words.map((word) => { const start = pos; pos += ((word.length + 1) / letters) * (end - line.start); return { word, start, end: pos }; }) };
+  });
+}
+$('editLyricsBtn').onclick = () => {
+  $('lyricsText').value = (project.lyrics || []).map((l) => `${clockExact(l.start)} ${l.text}`).join('\n');
+  $('lyricsError').textContent = '';
+  $('lyricsDlg').showModal();
+};
+$('lyricsForm').onsubmit = async (e) => {
+  e.preventDefault();
+  let lyrics;
+  try { lyrics = parseLyrics($('lyricsText').value); } catch (err) {
+    $('lyricsError').textContent = err.row ? t('lyricsBad', { n: err.row }) : err.message;
+    return;
+  }
+  try {
+    await api(`/api/projects/${project.id}/lyrics`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lyrics }) });
+  } catch (err) { $('lyricsError').textContent = t('error', { msg: err.message }); return; }
+  project.lyrics = lyrics;
+  $('lyricsDlg').close();
+  readSong(); showPart();
+  toast(t('saved'));
+};
+
+/** Notes, drums and beats once more from the saved stems. Runs as a job, so the song can keep playing. */
+async function retranscribe() {
+  const { id, filename } = project;
+  $('viewMenu').open = false;
+  if ([...jobs.values()].some((j) => j.projectId === id && !j.failed)) return;
+  try {
+    const { job_id } = await api(`/api/projects/${id}/retranscribe?ui_lang=${lang}`, { method: 'POST' });
+    trackJob({ job_id, filename, kind: 'retranscribe', project_id: id });
+  } catch (err) { toast(t('error', { msg: err.message })); }
+}
+/** Shows new notes in place: the audio is the same, so playback goes on. */
+async function updated(id, name) {
+  if (project?.id === id) {
+    try {
+      const next = await api(`/api/projects/${id}`);
+      if (project?.id !== id) return;
+      // A bar line moved by hand counted the old beats
+      if (String(next.beats) !== String(project.beats) && prefs.songs[id]) { delete prefs.songs[id].phase; savePrefs(); }
+      project = next;
+      refreshSong();
+    } catch (err) { toast(t('error', { msg: err.message })); return; }
+  }
+  toast(t('updated', { name: songName(name) }));
+}
+function refreshSong() { readSong(); drawRuler(); showLoop(); showPart(); }
+
+// ---------------------------------------------------------------- controls
+
+$('songBtn').onclick = $('libraryBtn').onclick = openLibrary;
+$('search').oninput = showSongs;
+$('newBtn').onclick = $('emptyBtn').onclick = () => openNew(null);
+$('file').onchange = (e) => chooseFile(e.target.files[0]);
+$('newForm').onsubmit = () => analyze(file);
+for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
+for (const d of document.querySelectorAll('dialog')) d.addEventListener('pointerdown', (e) => {
+  const r = d.getBoundingClientRect(); // a press outside the box is on the backdrop
+  if (e.target === d && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) && d.id !== 'lyricsDlg') d.close();
+});
+
+const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
+let dragDepth = 0;
+addEventListener('dragenter', (e) => { if (hasFiles(e)) { dragDepth++; document.body.classList.add('dragging'); } });
+addEventListener('dragleave', (e) => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
+addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0; document.body.classList.remove('dragging');
+  if (e.dataTransfer.files[0]) openNew(e.dataTransfer.files[0]);
+});
+
+$('play').onclick = togglePlay;
+$('toStart').onclick = () => seek(0);
+$('prevBar').onclick = () => stepBar(-1);
+$('nextBar').onclick = () => stepBar(1);
+$('slower').onclick = () => setSpeed(engine.speed - 0.05);
+$('faster').onclick = () => setSpeed(engine.speed + 0.05);
+$('speed').onclick = () => setSpeed(1);
+$('loopA').onclick = () => loopEdge('a');
+$('loopB').onclick = () => loopEdge('b');
+$('loopOn').onclick = () => setLoop(loop, !loopOn);
+$('loopClear').onclick = () => setLoop(null, false);
+$('click').onclick = () => setClick(!engine.clickOn);
+$('countIn').onclick = () => setCountIn(!engine.countIn);
+$('volume').oninput = (e) => { prefs.volume = e.target.value / 100; engine.setVolume(prefs.volume); savePrefs(); };
+$('resetMix').onclick = () => { for (const p of parts) mix[p] = { volume: 1, mute: false, solo: false }; buildMixer(); applyMix(); showPart(); };
+
+// Drag the live view sideways to scrub, or use the wheel to zoom
+$('live').onpointerdown = (e) => {
+  const cv = $('live'), x0 = e.clientX, t0 = engine.time();
+  cv.setPointerCapture(e.pointerId);
+  let moved = false;
+  cv.onpointermove = (ev) => { if (moved || Math.abs(ev.clientX - x0) > 4) { moved = true; seek(t0 - ((ev.clientX - x0) / cv.clientWidth) * prefs.zoom); } };
+  cv.onpointerup = cv.onpointercancel = (ev) => {
+    cv.onpointermove = cv.onpointerup = cv.onpointercancel = null;
+    if (!moved && ev.type === 'pointerup') { const box = cv.getBoundingClientRect(); seek(t0 + ((ev.clientX - box.left) / box.width - NEEDLE) * prefs.zoom); }
+  };
+};
+$('live').addEventListener('wheel', (e) => { e.preventDefault(); setZoom(prefs.zoom * (e.deltaY > 0 ? 1.12 : 0.89)); }, { passive: false });
+function setZoom(v) {
+  prefs.zoom = clamp(v, 2, 16); savePrefs();
+  $('zoom').value = prefs.zoom; $('zoomOut').textContent = `${prefs.zoom.toFixed(1)} ${t('sec')}`;
+  invalidate();
+}
+$('zoom').oninput = (e) => setZoom(Number(e.target.value));
+
+const setting = (change) => { change(); savePrefs(); cache = {}; showPart(); };
+$('tuningSel').onchange = (e) => setting(() => { prefs.tuning[part] = e.target.value; });
+$('positionSel').onchange = (e) => setting(() => { prefs.position[part] = e.target.value; });
+$('perLine').onchange = (e) => setting(() => { prefs.perLine = Number(e.target.value); });
+for (const id of ['labels', 'merge', 'snap']) $(id).onchange = (e) => setting(() => { prefs[id] = e.target.checked; });
+$('dark').onchange = (e) => setting(() => { prefs.dark = e.target.checked; showPaper(); });
+$('scoreKind').onclick = (e) => { const v = e.target.dataset.v; if (v) setting(() => { prefs.scoreKind = v; showChoices(); }); };
+const barSetting = (change) => { change((prefs.songs[project.id] ??= {})); savePrefs(); refreshSong(); showChoices(); };
+$('perBar').onclick = (e) => { const n = Number(e.target.dataset.n); if (n) barSetting((s) => { s.perBar = n; delete s.phase; }); };
+$('barLeft').onclick = () => barSetting((s) => { s.phase = (grid.phase + grid.perBar - 1) % grid.perBar; });
+$('barRight').onclick = () => barSetting((s) => { s.phase = (grid.phase + 1) % grid.perBar; });
+$('againBtn').onclick = $('updateBtn').onclick = retranscribe;
+$('viewMenu').ontoggle = () => showChoices();
+
+function showPaper() { $('paper').classList.toggle('dark', prefs.dark); $('parts').classList.toggle('dark', prefs.dark); theme = null; }
+function showChoices() {
+  for (const b of $('scoreKind').children) b.setAttribute('aria-pressed', b.dataset.v === prefs.scoreKind);
+  $('perBar').replaceChildren(...[2, 3, 4, 5, 6, 7].map((n) => h('button', { data: { n }, 'aria-pressed': String(grid?.perBar === n) }, String(n))));
+}
+$('printBtn').onclick = () => print();
+
+async function listDevices(ask) {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    if (ask) (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((x) => x.stop());
+  } catch { /* names stay hidden */ }
+  const outputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput' && d.deviceId && d.deviceId !== 'default');
+  $('deviceSel').replaceChildren(h('option', { value: '' }, t('systemDefault')), ...outputs.map((d, i) => h('option', { value: d.deviceId }, d.label || t('deviceN', { n: i + 1 }))));
+  $('deviceSel').value = engine.sinkId;
+}
+$('deviceSel').onchange = (e) => engine.setSink(e.target.value).catch((err) => toast(t('error', { msg: err.message })));
+$('deviceNamesBtn').onclick = () => listDevices(true);
+$('testBtn').onclick = () => engine.testTone().catch((err) => toast(t('error', { msg: err.message })));
+$('soundMenu').ontoggle = (e) => { if (e.target.open) listDevices(false); };
+
+addEventListener('pointerdown', (e) => { for (const m of document.querySelectorAll('.menu[open]')) if (!m.contains(e.target)) m.open = false; });
+
+// Tabs move with the arrow keys once one has focus
+$('parts').onkeydown = (e) => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!step) return;
+  e.preventDefault(); e.stopPropagation();
+  selectPart(parts[(parts.indexOf(part) + step + parts.length) % parts.length]);
+  $('parts').querySelector('[aria-selected="true"]').focus();
+};
+
+// By key position (e.code), so the shortcuts also work with a Ukrainian layout
+const KEYS = {
+  Space: togglePlay, ArrowLeft: () => stepBar(-1), ArrowRight: () => stepBar(1), Home: () => seek(0),
+  BracketLeft: () => loopEdge('a'), BracketRight: () => loopEdge('b'), KeyL: () => loop && setLoop(loop, !loopOn),
+  KeyM: () => { mix[part].mute = !mix[part].mute; applyMix(); }, KeyS: () => { mix[part].solo = !mix[part].solo; applyMix(); },
+  KeyC: () => setClick(!engine.clickOn), KeyI: () => setCountIn(!engine.countIn), Minus: () => setSpeed(engine.speed - 0.05), Equal: () => setSpeed(engine.speed + 0.05),
+};
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { for (const m of document.querySelectorAll('.menu[open]')) { m.open = false; m.querySelector('summary').focus(); } return; }
+  if (!project || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
+  if (e.target.closest('input, select, textarea')) return;
+  if (e.code === 'Space' && e.target.closest('button, summary, a') && e.target.matches(':focus-visible')) return; // let Space press it
+  const digit = /^Digit([1-6])$/.exec(e.code), action = digit ? parts[digit[1] - 1] && (() => selectPart(parts[digit[1] - 1])) : KEYS[e.code];
+  if (!action) return;
+  e.preventDefault();
+  action();
+});
+
+function showText() {
+  translatePage();
+  for (const b of $('langSeg').children) b.setAttribute('aria-pressed', b.dataset.lang === lang);
+  const sung = $('sungIn').value || 'auto';
+  $('sungIn').replaceChildren(h('option', { value: 'auto' }, t('detect')), ...songLanguages().map(([id, name]) => h('option', { value: id }, name)));
+  $('sungIn').value = sung;
+  $('perLine').replaceChildren(h('option', { value: 0 }, t('autoLine')), ...[1, 2, 3, 4, 6].map((n) => h('option', { value: n }, String(n))));
+  $('perLine').value = prefs.perLine;
+  $('keys').replaceChildren(...[
+    [t('k_space'), 'k_play'], ['← →', 'k_bars'], ['Home', 'k_start'], [t('k_ruler'), 'k_rulerDo'], ['[  ]', 'k_loop'], ['L', 'k_loopOn'],
+    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'],
+  ].flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, t(v))]));
+  chooseFile(file);
+  setZoom(prefs.zoom);
+  refreshPlay();
+  showHardware();
+  showLoop();
+  if (project) {
+    key = new Key(project.key); cache = {}; drawn = {};
+    $('songTitle').textContent = songName(project.filename);
+    buildMixer(); applyMix(); showPart();
+  }
+}
+$('langSeg').onclick = (e) => { if (e.target.dataset.lang) { setLang(e.target.dataset.lang); showText(); } };
+$('helpBtn').onclick = () => { $('moreMenu').open = false; $('helpDlg').showModal(); };
+
+let hardware = null;
+function showHardware() {
+  if (!hardware) return;
+  $('hardware').textContent = hardware.cuda_available ? t('hwGpu', { name: hardware.device_name, vram: hardware.vram_gb }) : t('hwCpu');
+  if (!hardware.cuda_available) { $('gpu').checked = false; $('gpu').disabled = true; }
+}
+
+let resizeTimer;
+new ResizeObserver(() => {
+  invalidate();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (!project) return;
+    drawRuler(); drawWaves();
+    if (mode() === 'score' && score && score.width !== scoreWidth()) { showScore(); drawn = {}; invalidate(); }
+  }, 120);
+}).observe(document.body);
+new ResizeObserver(invalidate).observe($('page'));
+
+// ---------------------------------------------------------------- start
+
+for (const id of ['labels', 'merge', 'snap', 'dark']) $(id).checked = prefs[id];
+$('volume').value = prefs.volume * 100;
+engine.setVolume(prefs.volume);
+setSpeed(1); setClick(false); setCountIn(prefs.countIn);
+showPaper();
+showText();
+api('/api/system').then((info) => { hardware = info; showHardware(); }).catch(() => {});
+api('/api/jobs').then(({ jobs: active }) => active.forEach(trackJob)).catch(() => {});
+loadSongs().then((list) => {
+  const wanted = list.find((s) => s.id === location.hash.slice(1)) || list[0];
+  if (wanted) openProject(wanted.id); else $('empty').hidden = false;
+}).catch(() => { $('empty').hidden = false; toast(t('offline')); });

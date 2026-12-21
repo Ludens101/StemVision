@@ -6,6 +6,7 @@ librosa>=0.10.2
 soundfile>=0.12.1
 scipy>=1.13.0
 pretty_midi>=0.2.10
+mido>=1.2.10
 resampy>=0.4.3
 mir-eval>=0.7
 imageio-ffmpeg>=0.5.1

@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>StemVision</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2328323a'/%3E%3Cpath d='M3 6v4M6 3v10M9 5v6M12 7v2' stroke='%23f6c453' stroke-width='2'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/studio/studio.css" />
+  <script type="module" src="/static/studio/js/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <button class="song" id="songBtn" aria-haspopup="dialog">
+      <span class="song-title" id="songTitle">StemVision</span>
+      <span class="song-facts" id="songFacts"></span>
+    </button>
+    <div class="topbar-actions">
+      <button class="btn" id="libraryBtn" aria-haspopup="dialog" data-t="library"></button>
+      <button class="btn lit" id="newBtn" aria-haspopup="dialog" data-t="newSong"></button>
+      <details class="menu" id="soundMenu">
+        <summary class="btn" data-t="sound"></summary>
+        <div class="menu-panel right">
+          <label class="field"><span data-t="outputDevice"></span><select id="deviceSel"></select></label>
+          <div class="row">
+            <button class="btn" id="deviceNamesBtn" data-t="findDevices"></button>
+            <button class="btn" id="testBtn" data-t="testSound"></button>
+          </div>
+          <p class="hint" data-t="findDevicesHint"></p>
+        </div>
+      </details>
+      <details class="menu" id="moreMenu">
+        <summary class="btn" data-t="more"></summary>
+        <div class="menu-panel right">
+          <div class="field"><span data-t="language"></span>
+            <div class="seg" id="langSeg"><button data-lang="en">English</button><button data-lang="uk">Українська</button></div>
+          </div>
+          <button class="btn" id="helpBtn" data-t="shortcuts"></button>
+          <a class="btn" href="/old" data-t="oldUi"></a>
+          <p class="hint" id="hardware"></p>
+        </div>
+      </details>
+    </div>
+  </header>
+
+  <div class="jobs" id="jobs"></div>
+
+  <main class="empty" id="empty" hidden>
+    <h1 data-t="emptyTitle"></h1>
+    <p data-t="emptyText"></p>
+    <button class="btn lit big" id="emptyBtn" data-t="chooseSong"></button>
+  </main>
+
+  <main class="studio" id="studio" hidden>
+    <section class="sheet">
+      <div class="parts" id="parts" role="tablist" data-t-label="parts"></div>
+      <div class="paper" id="paper">
+        <div class="tools">
+          <div class="seg" id="modes"></div>
+          <div class="row" id="fretTools">
+            <label class="inline"><span data-t="tuning"></span><select id="tuningSel"></select></label>
+            <label class="inline"><span data-t="position"></span><select id="positionSel"></select></label>
+          </div>
+          <button class="link" id="updateBtn" data-t="outdated"></button>
+          <span class="spacer"></span>
+          <button class="btn" id="editLyricsBtn" data-t="editLyrics"></button>
+          <button class="btn" id="printBtn" data-t="print"></button>
+          <details class="menu" id="exportMenu">
+            <summary class="btn" data-t="export"></summary>
+            <div class="menu-panel right" id="exports"></div>
+          </details>
+          <details class="menu" id="viewMenu">
+            <summary class="btn" data-t="view"></summary>
+            <div class="menu-panel right">
+              <label class="field" data-for="live"><span><span data-t="zoom"></span> <output id="zoomOut"></output></span><input type="range" id="zoom" min="2" max="16" step="0.5" /></label>
+              <label class="field" data-for="score"><span data-t="perLine"></span><select id="perLine"></select></label>
+              <div class="field" data-for="score fretted"><span data-t="scoreShows"></span>
+                <div class="seg" id="scoreKind"><button data-v="both" data-t="staffAndTab"></button><button data-v="staff" data-t="staff"></button><button data-v="tab" data-t="tab"></button></div>
+              </div>
+              <label class="check"><input type="checkbox" id="labels" /><span data-t="noteNames"></span></label>
+              <label class="check"><input type="checkbox" id="merge" /><span data-t="mergeRepeats"></span></label>
+              <label class="check" data-for="live fretted"><input type="checkbox" id="snap" /><span data-t="snap"></span></label>
+              <label class="check"><input type="checkbox" id="dark" /><span data-t="darkPaper"></span></label>
+              <hr />
+              <div class="field"><span data-t="beatsPerBar"></span><div class="seg" id="perBar"></div></div>
+              <div class="field"><span data-t="moveBars"></span>
+                <div class="row"><button class="btn" id="barLeft" data-t="beatEarlier"></button><button class="btn" id="barRight" data-t="beatLater"></button></div>
+              </div>
+              <hr />
+              <button class="btn" id="againBtn" data-t="again"></button>
+              <p class="hint" data-t="againHint"></p>
+            </div>
+          </details>
+        </div>
+        <div class="page" id="page" role="tabpanel" tabindex="-1">
+          <canvas id="live"></canvas>
+          <div class="score" id="score"></div>
+          <div class="list" id="list"></div>
+          <div class="lyrics" id="lyrics"></div>
+          <p class="nothing" id="nothing"></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="mixer" data-t-label="mixer">
+      <div class="lanes" id="lanes">
+        <div class="lane ruler">
+          <div class="strip"><button class="link" id="resetMix" data-t="resetMix"></button></div>
+          <div class="wave" id="ruler"></div>
+        </div>
+        <div id="stems"></div>
+        <div class="overlay" id="overlay"><div class="loop" id="loopArea" hidden></div><div class="played" id="played"></div></div>
+      </div>
+    </section>
+
+    <footer class="transport">
+      <div class="group">
+        <button class="key" id="toStart" data-t-label="toStart"><svg viewBox="0 0 20 20"><path d="M4 4h2.5v12H4zM16 4v12L7.5 10z" /></svg></button>
+        <button class="key" id="prevBar" data-t-label="prevBar"><svg viewBox="0 0 20 20"><path d="M10 4v12L2 10zM18 4v12l-8-6z" /></svg></button>
+        <button class="key play" id="play"><svg viewBox="0 0 20 20"><path class="i-play" d="M5 3v14l12-7z" /><path class="i-pause" d="M5 3h3.6v14H5zM11.4 3H15v14h-3.6z" /></svg></button>
+        <button class="key" id="nextBar" data-t-label="nextBar"><svg viewBox="0 0 20 20"><path d="M2 4v12l8-6zM10 4v12l8-6z" /></svg></button>
+      </div>
+      <div class="clock"><span class="now" id="now">0:00</span><span class="sub"><span id="total"></span><span id="barNow"></span></span></div>
+      <div class="chords" aria-hidden="true"><span class="now" id="chordNow"></span><span class="sub"><span data-t="next"></span> <b id="chordNext"></b></span></div>
+      <div class="group end">
+        <div class="knob"><span class="cap" data-t="speed"></span>
+          <div class="seg"><button id="slower" data-t-label="slower">−</button><button id="speed" data-t-label="speedReset">100%</button><button id="faster" data-t-label="faster">+</button></div>
+        </div>
+        <div class="knob"><span class="cap" id="loopCap"></span>
+          <div class="seg"><button id="loopA" data-t-label="loopStart">A</button><button id="loopB" data-t-label="loopEnd">B</button><button id="loopOn" data-t="loop"></button><button id="loopClear" data-t-label="loopClear">×</button></div>
+        </div>
+        <div class="knob"><span class="cap" data-t="metronome"></span><div class="seg"><button id="click" data-t="click"></button><button id="countIn" data-t="countIn"></button></div></div>
+        <label class="knob"><span class="cap" data-t="volume"></span><input type="range" id="volume" min="0" max="150" value="100" /></label>
+      </div>
+    </footer>
+  </main>
+
+  <dialog class="drawer" id="libraryDlg">
+    <div class="dlg-head"><h2 data-t="library"></h2><button class="btn" data-close data-t="close"></button></div>
+    <input type="search" id="search" data-t-placeholder="search" />
+    <div class="songs" id="songs"></div>
+  </dialog>
+
+  <dialog id="newDlg">
+    <form method="dialog" id="newForm">
+      <div class="dlg-head"><h2 data-t="newSong"></h2><button type="button" class="btn" data-close data-t="close"></button></div>
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept="audio/*,video/*,.mkv,.flac" />
+        <strong id="fileName"></strong><span class="hint" data-t="formats"></span>
+      </label>
+      <fieldset><legend data-t="splitInto"></legend>
+        <label class="check"><input type="radio" name="demucs" value="htdemucs_6s" checked /><span data-t="six"></span></label>
+        <label class="check"><input type="radio" name="demucs" value="htdemucs" /><span data-t="four"></span></label>
+      </fieldset>
+      <div class="two">
+        <label class="field"><span data-t="lyricsModel"></span>
+          <select id="whisper">
+            <option value="large-v3-turbo" data-t="wLarge"></option>
+            <option value="medium" data-t="wMedium"></option>
+            <option value="small" selected data-t="wSmall"></option>
+            <option value="base" data-t="wBase"></option>
+          </select></label>
+        <label class="field"><span data-t="sungIn"></span><select id="sungIn"></select></label>
+      </div>
+      <label class="check"><input type="checkbox" id="gpu" checked /><span data-t="useGpu"></span></label>
+      <p class="hint" data-t="offlineHint"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" id="startBtn" data-t="analyze"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="lyricsDlg">
+    <form method="dialog" id="lyricsForm">
+      <div class="dlg-head"><h2 data-t="editLyrics"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <p class="hint" data-t="lyricsHint"></p>
+      <textarea id="lyricsText" spellcheck="false" rows="16"></textarea>
+      <p class="error" id="lyricsError" role="alert"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="saveLyrics"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="helpDlg">
+    <div class="dlg-head"><h2 data-t="shortcuts"></h2><button class="btn" data-close data-t="close"></button></div>
+    <dl id="keys"></dl>
+  </dialog>
+
+  <div class="dropveil" id="dropveil" data-t="dropAnywhere"></div>
+  <div class="toast" id="toast" role="status"></div>
+</body>
+</html>

@@ -6,6 +6,20 @@ All neural models run locally on your machine (NVIDIA CUDA GPU or CPU) and are c
 
 ---
 
+## Interface
+
+The studio opens on the sheet you play from, with all parts lined up below it on one timeline.
+
+- **One sheet per part**: scrolling TAB, staff, piano roll or drum hits, big follow-along lyrics, a full written score to print, or a note list.
+- **Practice tools**: 30–150% speed **without changing the pitch**, gapless loops (drag across the bar numbers), a metronome that follows the song's real beats, a one-bar count-in before playing and before each loop, mute/solo/volume per part.
+- **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
+- **Transcribe again**: rewrites the notes, drums and beats of a saved song from its separated audio in seconds, without touching the lyrics. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
+- **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
+
+The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also under *More*).
+
+---
+
 ## Features
 
 - **6-Stem Neural Separation (`Demucs`)**
@@ -13,20 +27,20 @@ All neural models run locally on your machine (NVIDIA CUDA GPU or CPU) and are c
   - Interactive DAW-style mixer with per-stem volume, **Solo / Mute**, mini waveforms, and one-click WAV export.
 - **Polyphonic Pitch & MIDI Transcription (`Basic Pitch ONNX`)**
   - Transcribes every melodic stem (Vocals, Guitar, Bass, Piano, Other) into timestamped MIDI notes.
-  - Exports individual `.mid` files per instrument.
+  - Exports individual `.mid` files per instrument, with the song's real tempo, bar lines and key, so they line up in a DAW or notation program.
 - **Viterbi DP Guitar & Bass Tablature Engine**
   - Dynamic programming fingering solver minimizes hand jumps and avoids unplayable chord stretches (>4 frets).
-  - Supports multiple tunings (**Standard E**, **Drop D**, **Eb Standard**, **Drop C**, **4-string / 5-string Bass**), hand-position presets (**Auto / Frets 0–5 / Frets 5–12**), and optional **1/16-note BPM grid quantization**.
+  - Detects the tuning, or choose one (**E / E♭ / D standard**, **Drop D / C / B**, **4-string / 5-string Bass**), hand-position presets (**Auto / Frets 0–5 / Frets 5–12**), and optional **1/16-note BPM grid quantization**.
 - **Physics-Based Multi-Label Drum Transcription**
-  - Classifies isolated drum hits into **Kick**, **Snare**, **Toms**, and **Hi-Hat / Crash** using multi-band spectral ratios and aligns patterns to the track's detected **4/4 BPM grid** (`first_beat`).
-  - Supports instant **Re-analyze Drums** on saved projects without re-running Demucs.
+  - Classifies isolated drum hits into **Kick**, **Snare**, **Toms**, and **Hi-Hat / Crash** using multi-band spectral ratios and aligns patterns to the track's detected beats.
+  - Can be run again on saved projects without re-running Demucs.
 - **Full Printable Vector Sheet Music & Songsterr-Style TAB Mode**
   - Opens a full-song vector SVG score for any stem: **Treble Clef (`𝄞`)**, **Bass Clef (`𝄢`)**, **Piano Grand Staff (`𝄞 + 𝄢`)**, **5-Line Percussion Staff**, **TAB Only (Songsterr style with duration stems)**, or a **searchable Notes Table**.
   - Clean `@media print` CSS for crisp **Print / Save as PDF** output. Click any system or row to jump playback directly to that bar.
 - **Word-by-Word Karaoke & Lyrics Editor (`Faster-Whisper`)**
   - Automatic vocal transcription with word-level timestamps, inline lyrics editing, and `.lrc` export.
 - **Practice & Playback Tools**
-  - Synchronized multi-stem Web Audio playback, **0.5× – 1.25×** speed control, **A–B loop**, audio output device selector (`setSinkId`), test tone, and persistent local project library.
+  - Synchronized multi-stem Web Audio playback, **30–150%** pitch-preserving speed control, **A–B loop**, metronome, audio output device selector (`setSinkId`), test tone, and persistent local project library.
 - **Bilingual Interface (`EN | UA`)**
   - Instant **English** (default) and **Ukrainian** UI + backend progress localization, persisted in `localStorage`.
 
@@ -108,7 +122,12 @@ StemVision/
 ├── server.py            # FastAPI backend, REST API, audio/MIDI/LRC streaming & export
 ├── pipeline.py          # Local AI pipeline (Demucs, Basic Pitch ONNX, Faster-Whisper, Drums, Chords)
 ├── static/
-│   └── index.html       # Single-file Studio UI (DAW mixer, Canvas renderers, Viterbi TABs, SVG Sheet Music, EN/UA i18n)
+│   ├── studio/          # Current UI, plain HTML/CSS/JS modules, no build step
+│   │   ├── index.html, studio.css
+│   │   └── js/          # app (page logic), engine + worklet (audio), music (beats, spelling, fingering),
+│   │                    # live (scrolling view), score (written score), i18n (EN/UA texts)
+│   └── index_old.html   # Old UI, unchanged, served at /old
+├── tests/               # python -m unittest discover tests
 ├── requirements.txt     # Python dependencies
 ├── setup.bat            # Windows automated environment installer
 ├── start.bat            # Windows server launcher
@@ -122,10 +141,18 @@ StemVision/
 
 - **Backend**: Python 3.12, FastAPI, Uvicorn
 - **AI / DSP**: PyTorch, Demucs, Spotify Basic Pitch (ONNX Runtime), Faster-Whisper, Librosa, SciPy, PrettyMIDI, SoundFile, `imageio-ffmpeg`
-- **Frontend**: Vanilla HTML5 / CSS3 / JavaScript, Web Audio API, HiDPI HTML5 Canvas, Vector SVG Sheet Music
+- **Frontend**: Vanilla HTML5 / CSS3 / JavaScript, Web Audio API (AudioWorklet), HiDPI HTML5 Canvas, Vector SVG Sheet Music
+
+---
+
+## Settings
+
+Optional environment variables: `STEMVISION_PORT` (default `8000`) and `STEMVISION_PROJECTS` (folder for saved songs, default `projects/`).
 
 ---
 
 ## Privacy & Offline Operation
+
+The server only answers this computer, and refuses requests that come from other websites.
 
 StemVision does not send your audio files to any external cloud API. Model weights are downloaded once from Hugging Face / PyTorch Hub into `models_cache/` on first use; afterward, the entire application runs 100% locally and offline.

@@ -8,9 +8,11 @@ StemVision v2 — Local AI Audio Analysis Pipeline
   5. Clean-stem Drum Transcription (Kick/Snare/Toms/Hi-Hat/Crash) + Chords + BPM + Key
 """
 
+import inspect
 import json
 import math
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -54,6 +56,20 @@ NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 def midi_to_name(midi: int) -> str:
     return f"{NOTE_NAMES[midi % 12]}{(midi // 12) - 1}"
+
+def write_json_atomic(path: Path, data: Dict):
+    """Write next to the target and swap it in, so a crash never leaves a truncated analysis.json."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+def format_lrc(lines: List[Dict]) -> str:
+    out = []
+    for ln in lines:
+        cs = max(0, round(float(ln.get("start", 0)) * 100))  # whole centiseconds, so 59.999 never prints as :60.00
+        text = " ".join(str(ln.get("text", "")).split())
+        out.append(f"[{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}] {text}")
+    return "\n".join(out)
 
 def get_ffmpeg_exe() -> str:
     import imageio_ffmpeg
@@ -105,7 +121,10 @@ def decode_to_wav(input_path: Path, output_wav: Path, sr: int = 44100) -> float:
         "-ac", "2",
         str(output_wav),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # FFmpeg prints file tags as UTF-8; the Windows locale codec (e.g. cp1251) cannot decode all of them
+    res = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace"
+    )
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg decode failed: {res.stderr[-500:]}")
     info = sf.info(str(output_wav))
@@ -120,7 +139,9 @@ def encode_mp3_for_web(wav_path: Path, mp3_path: Path):
         "-b:a", "192k",
         str(mp3_path),
     ]
-    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        mp3_path.unlink(missing_ok=True)  # the server falls back to the WAV when there is no MP3
 
 def compute_waveform_peaks(audio: np.ndarray, num_bins: int = 600) -> List[float]:
     mono = audio.mean(axis=1) if audio.ndim == 2 else audio
@@ -195,6 +216,22 @@ def separate_stems_demucs(
             if uk else f"Demucs separating track into {len(model.sources)} stems ({device.upper()})..."
         )
 
+    # Report real progress per audio segment. progress_cb may raise to cancel the job.
+    # (Older Demucs releases have no callback; there the bar simply waits at 20%.)
+    extra = {}
+    if progress_cb and "callback" in inspect.signature(apply_model).parameters:
+        sep_msg = (
+            f"Demucs розділяє трек на {len(model.sources)} партій ({device.upper()})..."
+            if uk else f"Demucs separating track into {len(model.sources)} stems ({device.upper()})..."
+        )
+
+        def _on_segment(d: Dict):
+            if d.get("state") == "end":
+                done = d.get("segment_offset", 0) / max(1, d.get("audio_length", 1))
+                progress_cb(20 + 22 * min(1.0, done), sep_msg)
+
+        extra["callback"] = _on_segment
+
     with torch.no_grad():
         sources = apply_model(
             model,
@@ -204,6 +241,7 @@ def separate_stems_demucs(
             split=True,
             overlap=0.25,
             progress=False,
+            **extra,
         )[0]  # (S, 2, N)
 
     sources = sources * std + mean
@@ -240,30 +278,144 @@ def separate_stems_demucs(
 # =============================================================================
 # STAGE 3: POLYPHONIC NOTE & MIDI TRANSCRIPTION (BASIC PITCH ONNX + FALLBACK)
 # =============================================================================
-def _save_notes_to_midi(notes: List[Dict], midi_path: Path, program: int = 0, is_drum: bool = False):
-    import pretty_midi
-    pm = pretty_midi.PrettyMIDI()
-    inst = pretty_midi.Instrument(program=program, is_drum=is_drum)
-    for ev in notes:
-        start = max(0.0, float(ev["start"]))
-        end = max(start + 0.04, float(ev["end"]))
-        pitch = int(max(0, min(127, ev["midi"])))
-        vel = int(max(20, min(127, ev.get("velocity", 90))))
-        inst.notes.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=start, end=end))
-    pm.instruments.append(inst)
-    pm.write(str(midi_path))
+# (stem, lowest note, highest note, General MIDI program)
+MELODIC_SPECS = [
+    ("guitar", 35, 88, 29),  # Electric Guitar (overdriven), down to B1 so drop tunings keep their low notes
+    ("bass",   23, 60, 33),  # Electric Bass, down to the low B of a 5-string
+    ("vocals", 45, 88, 52),  # Choir/Voice
+    ("piano",  21, 108, 0),  # Acoustic Piano
+    ("other",  36, 96, 80),  # Synth/Other
+]
+# piece -> (General MIDI drum note, length in seconds, velocity)
+DRUM_MIDI = {"kick": (36, 0.08, 110), "snare": (38, 0.08, 105), "toms": (45, 0.10, 95), "hihat": (42, 0.05, 80)}
+MIDI_PPQ = 480
+
+
+def _midi_time_map(data: Dict, per_bar: int, downbeat: Optional[float]) -> Tuple[List[float], List[int], int]:
+    """
+    Pins song time to MIDI ticks, one point per beat, so bars in the file are bars of the song while
+    every note still sounds at its real time. Returns (times, ticks, beats in the bar before `downbeat`).
+    """
+    bpm = data.get("bpm") or 0
+    step = 60.0 / (bpm if bpm > 40 else 120.0)
+    end = float(data.get("duration") or 0) + 2 * step
+    beats = [float(t) for t in data.get("beats") or []]
+    if len(beats) < 9:  # analyzed before beats were stored
+        first = float(data.get("first_beat") or 0)
+        beats = [first + i * step for i in range(int(end / step) + 1)]
+    gaps = np.diff(beats)
+    head, tail = float(np.median(gaps[:8])), float(np.median(gaps[-8:]))
+    while beats[0] - head >= 0:
+        beats.insert(0, beats[0] - head)
+    while beats[-1] < end:
+        beats.append(beats[-1] + tail)
+
+    # First bar line at or after the start of the song
+    one = int(np.argmin(np.abs(np.array(beats) - downbeat))) if downbeat is not None else 0
+    beats = beats[one % per_bar:]
+    # What comes before it becomes a short pickup bar, or is absorbed by the first beat if tiny
+    pickup = round(beats[0] / head)
+    if pickup == 0:
+        beats[0] = 0.0
+        return beats, [i * MIDI_PPQ for i in range(len(beats))], 0
+    return [0.0] + beats, [0] + [(pickup + i) * MIDI_PPQ for i in range(len(beats))], pickup
+
+
+def _midi_key(name: str) -> Optional[str]:
+    m = re.fullmatch(r"([A-G]#?) (major|minor)", name or "")
+    if not m:
+        return None
+    if m[2] == "major":
+        return {"A#": "Bb", "D#": "Eb", "G#": "Ab", "C#": "Db"}.get(m[1], m[1])
+    return {"A#": "Bb"}.get(m[1], m[1]) + "m"
+
+
+def build_midi(data: Dict, stem: str, per_bar: int = 4, downbeat: Optional[float] = None):
+    """One part of an analysis as a MIDI file with the song's own tempo, bars and key."""
+    import mido
+
+    times, ticks, pickup = _midi_time_map(data, per_bar, downbeat)
+    mid = mido.MidiFile(type=1, ticks_per_beat=MIDI_PPQ)
+
+    # (tick, order at the same tick, message)
+    meta = [(0, 0, mido.MetaMessage("time_signature", numerator=pickup or per_bar, denominator=4))]
+    if pickup and pickup != per_bar:
+        meta.append((ticks[1], 0, mido.MetaMessage("time_signature", numerator=per_bar, denominator=4)))
+    key = _midi_key(data.get("key", ""))
+    if key:
+        meta.append((0, 1, mido.MetaMessage("key_signature", key=key)))
+    last = None
+    for i in range(len(times) - 1):
+        tempo = round((times[i + 1] - times[i]) * 1e6 * MIDI_PPQ / (ticks[i + 1] - ticks[i]))
+        if tempo != last:
+            meta.append((ticks[i], 2, mido.MetaMessage("set_tempo", tempo=tempo)))
+            last = tempo
+
+    if stem == "drums":
+        channel, program = 9, 0
+        notes = [
+            {"midi": note, "start": t, "end": t + length, "velocity": velocity}
+            for piece, (note, length, velocity) in DRUM_MIDI.items()
+            for t in (data.get("drums") or {}).get(piece, [])
+        ]
+    else:
+        channel, program = 0, next((spec[3] for spec in MELODIC_SPECS if spec[0] == stem), 0)
+        notes = (data.get("notes") or {}).get(stem) or []
+
+    spans: List[List[int]] = []  # start tick, end tick, pitch, velocity
+    sounding: Dict[int, List[int]] = {}
+    for n in sorted(notes, key=lambda x: x["start"]):
+        start = max(0.0, float(n["start"]))
+        t0, t1 = (int(round(float(x))) for x in np.interp([start, max(start + 0.04, float(n["end"]))], times, ticks))
+        pitch = max(0, min(127, int(n["midi"])))
+        before = sounding.get(pitch)
+        if before and before[0] == t0:
+            before[1] = max(before[1], t1)
+            continue
+        if before:  # a new strike ends the same note still sounding, or its note-off would cut the new one
+            before[1] = min(before[1], t0)
+        span = [t0, max(t0 + 1, t1), pitch, max(20, min(127, int(n.get("velocity", 90))))]
+        spans.append(span)
+        sounding[pitch] = span
+    events = [(0, 0, mido.Message("program_change", channel=channel, program=program))]
+    for t0, t1, pitch, velocity in spans:
+        events.append((t0, 2, mido.Message("note_on", channel=channel, note=pitch, velocity=velocity)))
+        events.append((t1, 1, mido.Message("note_off", channel=channel, note=pitch, velocity=0)))
+
+    for name, items in (("Tempo", meta), (stem.capitalize(), events)):
+        track = mido.MidiTrack([mido.MetaMessage("track_name", name=name)])
+        now = 0
+        for tick, _, msg in sorted(items, key=lambda e: e[:2]):
+            track.append(msg.copy(time=tick - now))
+            now = tick
+        mid.tracks.append(track)
+    return mid
+
+
+def write_midi_files(project_dir: Path, data: Dict) -> List[str]:
+    """Rewrites the midi folder from the analysis. Returns the parts that have a file."""
+    midi_dir = project_dir / "midi"
+    midi_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for stem in data["stems"]:
+        has_notes = any((data.get("drums") or {}).values()) if stem == "drums" else bool(data["notes"].get(stem))
+        path = midi_dir / f"{stem}.mid"
+        if has_notes:
+            build_midi(data, stem).save(str(path))
+            written.append(stem)
+        else:
+            path.unlink(missing_ok=True)
+    return sorted(written)
 
 
 def transcribe_stem_notes(
     wav_path: Path,
-    midi_out: Path,
     stem_role: str,
     min_midi: int,
     max_midi: int,
-    gm_program: int = 0,
 ) -> Tuple[List[Dict], str]:
     """
-    Transcribes a clean isolated stem to polyphonic notes + .mid file.
+    Transcribes a clean isolated stem to polyphonic notes.
     Uses Spotify Basic Pitch (ONNX) when installed; falls back to librosa pYIN/CQT.
     """
     min_freq = float(440.0 * (2.0 ** ((min_midi - 69) / 12.0)))
@@ -320,7 +472,6 @@ def transcribe_stem_notes(
                     cleaned.append(ev)
             notes = cleaned
 
-        _save_notes_to_midi(notes, midi_out, program=gm_program)
         return notes, "basic-pitch-onnx"
     except Exception as e:
         print(f"[Basic Pitch fallback for {stem_role}]: {e}")
@@ -375,7 +526,6 @@ def transcribe_stem_notes(
     for ev in notes:
         ev["start"] = round(ev["start"], 3)
         ev["end"] = round(ev["end"], 3)
-    _save_notes_to_midi(notes, midi_out, program=gm_program)
     return notes, "librosa-fallback"
 
 
@@ -458,22 +608,33 @@ def transcribe_lyrics_whisper(
         model = _load_whisper("cpu")
         lines, detected_lang = _run_model(model)
 
-    # Save LRC file
-    lrc_lines = []
-    for ln in lines:
-        t = ln["start"]
-        mm = int(t // 60)
-        ss = t % 60
-        lrc_lines.append(f"[{mm:02d}:{ss:05.2f}] {ln['text']}")
-    lrc_out.write_text("\n".join(lrc_lines), encoding="utf-8")
-
+    lrc_out.write_text(format_lrc(lines), encoding="utf-8")
     return lines, detected_lang
 
 
 # =============================================================================
 # STAGE 5: CLEAN-STEM DRUM TRANSCRIPTION, BPM, KEY & CHORDS
 # =============================================================================
-def analyze_clean_drums(drums_wav: Path, midi_out: Path) -> Tuple[Dict[str, List[float]], float, float]:
+def track_beats(y: np.ndarray, sr: int, hop: int) -> Tuple[float, List[float]]:
+    """
+    Returns (bpm, beat times). The times are what bar lines must be drawn from: one BPM number for
+    a whole song drifts off a real performance within a minute.
+    """
+    import librosa
+
+    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    _, frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop)
+    beats = np.atleast_1d(librosa.frames_to_time(frames, sr=sr, hop_length=hop)).astype(float)
+    if len(beats) < 2:
+        return 0.0, []
+    bpm = 60.0 / float(np.median(np.diff(beats)))
+    if bpm < 70:
+        bpm *= 2.0
+        beats = np.sort(np.concatenate([beats, (beats[1:] + beats[:-1]) / 2]))
+    return bpm, [round(float(t), 3) for t in beats]
+
+
+def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float, float, List[float]]:
     """
     Unified onset detection + multi-label acoustic classification on isolated Demucs drums.
     Prevents double-kick resonance echoes, vertically aligns simultaneous hits,
@@ -487,18 +648,23 @@ def analyze_clean_drums(drums_wav: Path, midi_out: Path) -> Tuple[Dict[str, List
     freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
     n_frames = S.shape[1]
 
-    # Estimate accurate BPM and first beat on isolated drums
     onset_full = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
-    tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_full, sr=sr, hop_length=hop)
-    bpm = float(np.atleast_1d(tempo)[0]) if tempo is not None else 120.0
-    if bpm < 70:
-        bpm *= 2.0
-    first_beat = 0.0
-    if beat_frames is not None and len(beat_frames) > 0:
-        first_beat = float(librosa.frames_to_time(int(beat_frames[0]), sr=sr, hop_length=hop))
-        beat_sec = 60.0 / max(40.0, bpm)
-        # Fold first_beat modulo 1 beat so measure grid starts near 0.0 aligned with real pulse
-        first_beat = round(first_beat % beat_sec, 3)
+    bpm, beats = 0.0, []
+    if float(np.sqrt(np.mean(y ** 2))) > 1e-3:
+        bpm, beats = track_beats(y, sr, hop)
+    if not beats:
+        # No drums in this song: take the pulse from the other stems
+        y_rest = None
+        for name in ("guitar", "piano", "bass", "other"):
+            wav = drums_wav.with_name(f"{name}.wav")
+            if wav.exists():
+                y_stem, _ = librosa.load(str(wav), sr=sr, mono=True)
+                y_rest = y_stem if y_rest is None else y_rest + y_stem
+        if y_rest is not None:
+            bpm, beats = track_beats(y_rest, sr, hop)
+    bpm = bpm or 120.0
+    # Pulse offset within one beat, for the constant grid of the old UI
+    first_beat = round(beats[0] % (60.0 / bpm), 3) if beats else 0.0
 
     # 5 physically grounded acoustic bands
     def band_mean(lo: float, hi: float) -> np.ndarray:
@@ -538,7 +704,7 @@ def analyze_clean_drums(drums_wav: Path, midi_out: Path) -> Tuple[Dict[str, List
             unified_frames.append(f)
 
     if not unified_frames:
-        return {"kick": [], "snare": [], "toms": [], "hihat": []}, round(bpm, 1), first_beat
+        return {"kick": [], "snare": [], "toms": [], "hihat": []}, round(bpm, 1), first_beat, beats
 
     # Extract per-onset attack energy & pre-hit flux across all detected hits
     feats = []
@@ -636,25 +802,12 @@ def analyze_clean_drums(drums_wav: Path, midi_out: Path) -> Tuple[Dict[str, List
         if is_hat:
             hihat_times.append(t_sec)
 
-    # Save General MIDI drum track (Channel 10)
-    drum_midi_notes = []
-    for t in kick_times:
-        drum_midi_notes.append({"midi": 36, "start": t, "end": t + 0.08, "velocity": 110})
-    for t in snare_times:
-        drum_midi_notes.append({"midi": 38, "start": t, "end": t + 0.08, "velocity": 105})
-    for t in tom_times:
-        drum_midi_notes.append({"midi": 45, "start": t, "end": t + 0.10, "velocity": 95})
-    for t in hihat_times:
-        drum_midi_notes.append({"midi": 42, "start": t, "end": t + 0.05, "velocity": 80})
-    drum_midi_notes.sort(key=lambda x: x["start"])
-    _save_notes_to_midi(drum_midi_notes, midi_out, program=0, is_drum=True)
-
     return {
         "kick": kick_times,
         "snare": snare_times,
         "toms": tom_times,
         "hihat": hihat_times,
-    }, round(bpm, 1), first_beat
+    }, round(bpm, 1), first_beat, beats
 
 
 def analyze_chords_and_key(stems_dir: Path, stem_names: List[str]) -> Tuple[List[Dict], str]:
@@ -738,6 +891,58 @@ def analyze_chords_and_key(stems_dir: Path, stem_names: List[str]) -> Tuple[List
 # =============================================================================
 # FULL PIPELINE RUNNER
 # =============================================================================
+def transcribe_melodic_stems(
+    stems_dir: Path,
+    stem_names: List[str],
+    rms_db: Dict[str, float],
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    ui_lang: str = "en",
+    pct_from: float = 55,
+    pct_span: float = 18,
+) -> Tuple[Dict[str, List[Dict]], str]:
+    notes_by_stem: Dict[str, List[Dict]] = {}
+    engine = "basic-pitch-onnx"
+    active = [spec for spec in MELODIC_SPECS if spec[0] in stem_names]
+    for idx, (sname, lo, hi, _) in enumerate(active):
+        # Skip nearly silent piano/other stems (< -48 dBFS) to save time
+        if sname in ("piano", "other") and rms_db.get(sname, -60) < -48.0:
+            notes_by_stem[sname] = []
+            continue
+        if progress_cb:
+            progress_cb(
+                pct_from + (idx / len(active)) * pct_span,
+                f"Basic Pitch: розпізнавання нот та MIDI для «{sname}»..."
+                if ui_lang == "uk" else f"Basic Pitch: transcribing notes & MIDI for '{sname}'..."
+            )
+        notes_by_stem[sname], engine = transcribe_stem_notes(
+            stems_dir / f"{sname}.wav", stem_role=sname, min_midi=lo, max_midi=hi
+        )
+    return notes_by_stem, engine
+
+
+def retranscribe_project(
+    project_dir: Path,
+    data: Dict,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    ui_lang: str = "en",
+) -> Dict:
+    """
+    Notes, drums and beats once more from the saved stems, without separating the song again.
+    Returns the changed fields of analysis.json; lyrics and everything else stay as they are.
+    """
+    stems_dir = project_dir / "stems"
+    notes, engine = transcribe_melodic_stems(
+        stems_dir, data["stems"], data.get("rms_db") or {}, progress_cb, ui_lang, pct_from=5, pct_span=65
+    )
+    if progress_cb:
+        progress_cb(70, "Аналіз ударних і долей..." if ui_lang == "uk" else "Analyzing drums and beats...")
+    drums, bpm, first_beat, beats = analyze_clean_drums(stems_dir / "drums.wav")
+    return {
+        "notes": notes, "transcriber": engine,
+        "drums": drums, "bpm": bpm, "first_beat": first_beat, "beats": beats,
+    }
+
+
 def run_full_pipeline(
     input_path: Path,
     project_dir: Path,
@@ -753,8 +958,6 @@ def run_full_pipeline(
     uk = (ui_lang == "uk")
     project_dir.mkdir(parents=True, exist_ok=True)
     stems_dir = project_dir / "stems"
-    midi_dir = project_dir / "midi"
-    midi_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Decode audio/video
     if progress_cb:
@@ -767,38 +970,10 @@ def run_full_pipeline(
         orig_wav, stems_dir, model_name=demucs_model, use_gpu=use_gpu, progress_cb=progress_cb, ui_lang=ui_lang
     )
 
-    # 3. Polyphonic Note & MIDI Transcription per melodic stem
-    melodic_specs = [
-        ("guitar", 40, 88, 29),  # Electric Guitar (overdriven)
-        ("bass",   28, 60, 33),  # Electric Bass
-        ("vocals", 45, 88, 52),  # Choir/Voice
-        ("piano",  21, 108, 0),  # Acoustic Piano
-        ("other",  36, 96, 80),  # Synth/Other
-    ]
-    notes_by_stem: Dict[str, List[Dict]] = {}
-    transcriber_engine = "basic-pitch-onnx"
-    active_melodic = [spec for spec in melodic_specs if spec[0] in stem_names]
-    for idx, (sname, lo, hi, prog) in enumerate(active_melodic):
-        # Skip nearly silent piano/other stems (< -48 dBFS) to save time
-        if sname in ("piano", "other") and rms_db.get(sname, -60) < -48.0:
-            notes_by_stem[sname] = []
-            continue
-        if progress_cb:
-            progress_cb(
-                55 + (idx / max(1, len(active_melodic))) * 18,
-                f"Basic Pitch: розпізнавання нот та MIDI для «{sname}»..."
-                if uk else f"Basic Pitch: transcribing notes & MIDI for '{sname}'..."
-            )
-        n_list, eng = transcribe_stem_notes(
-            stems_dir / f"{sname}.wav",
-            midi_dir / f"{sname}.mid",
-            stem_role=sname,
-            min_midi=lo,
-            max_midi=hi,
-            gm_program=prog,
-        )
-        notes_by_stem[sname] = n_list
-        transcriber_engine = eng
+    # 3. Polyphonic note transcription per melodic stem
+    notes_by_stem, transcriber_engine = transcribe_melodic_stems(
+        stems_dir, stem_names, rms_db, progress_cb, ui_lang
+    )
 
     # 4. Faster-Whisper word-level lyrics on clean isolated vocals
     if progress_cb:
@@ -807,13 +982,20 @@ def run_full_pipeline(
             f"Faster-Whisper ({whisper_model}): розпізнавання слів із чистого вокалу..."
             if uk else f"Faster-Whisper ({whisper_model}): transcribing lyrics from isolated vocals..."
         )
-    lyrics, detected_lang = transcribe_lyrics_whisper(
-        stems_dir / "vocals.wav",
-        project_dir / "lyrics.lrc",
-        model_size=whisper_model,
-        language=language,
-        use_gpu=use_gpu,
-    )
+    warnings: List[str] = []
+    try:
+        lyrics, detected_lang = transcribe_lyrics_whisper(
+            stems_dir / "vocals.wav",
+            project_dir / "lyrics.lrc",
+            model_size=whisper_model,
+            language=language,
+            use_gpu=use_gpu,
+        )
+    except Exception as e:
+        # E.g. the model is not downloaded yet and the PC is offline. Keep the finished stems and notes.
+        print(f"[Whisper failed, continuing without lyrics]: {e}")
+        lyrics, detected_lang = [], "unknown"
+        warnings.append("lyrics_failed")
 
     # 5. Clean-stem Drums + Chords + Key + BPM
     if progress_cb:
@@ -822,7 +1004,7 @@ def run_full_pipeline(
             "Аналіз чистих ударних (Kick/Snare/Toms/Hi-Hat), BPM, тональності та акордів..."
             if uk else "Analyzing clean drums (Kick/Snare/Toms/Hi-Hat), BPM, musical key & chords..."
         )
-    drums_hits, bpm, first_beat = analyze_clean_drums(stems_dir / "drums.wav", midi_dir / "drums.mid")
+    drums_hits, bpm, first_beat, beats = analyze_clean_drums(stems_dir / "drums.wav")
     chords, musical_key = analyze_chords_and_key(stems_dir, stem_names)
 
     # Remove giant raw original.wav after stems are ready (stems sum to original!)
@@ -841,6 +1023,7 @@ def run_full_pipeline(
         "duration": round(duration, 2),
         "bpm": bpm,
         "first_beat": first_beat,
+        "beats": beats,
         "key": musical_key,
         "language": detected_lang,
         "demucs_model": demucs_model,
@@ -855,12 +1038,11 @@ def run_full_pipeline(
         "drums": drums_hits,
         "chords": chords,
         "lyrics": lyrics,
-        "midi_files": sorted([p.stem for p in midi_dir.glob("*.mid")]),
+        "warnings": warnings,
     }
+    result["midi_files"] = write_midi_files(project_dir, result)
 
-    (project_dir / "analysis.json").write_text(
-        json.dumps(result, ensure_ascii=False), encoding="utf-8"
-    )
+    write_json_atomic(project_dir / "analysis.json", result)
     if progress_cb:
         progress_cb(100, f"Готово за {elapsed} с!" if uk else f"Done in {elapsed}s!")
     return result
