@@ -130,18 +130,39 @@ def decode_to_wav(input_path: Path, output_wav: Path, sr: int = 44100) -> float:
     info = sf.info(str(output_wav))
     return float(info.duration)
 
-def encode_mp3_for_web(wav_path: Path, mp3_path: Path):
-    ffmpeg = get_ffmpeg_exe()
-    cmd = [
-        ffmpeg, "-y",
-        "-i", str(wav_path),
-        "-codec:a", "libmp3lame",
-        "-b:a", "192k",
-        str(mp3_path),
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if res.returncode != 0:
-        mp3_path.unlink(missing_ok=True)  # the server falls back to the WAV when there is no MP3
+def stem_file(stems_dir: Path, name: str) -> Path:
+    """The saved audio of one part: FLAC, or WAV in songs from before that."""
+    flac = stems_dir / f"{name}.flac"
+    return flac if flac.exists() else stems_dir / f"{name}.wav"
+
+
+def shrink_stem(stems_dir: Path, name: str) -> int:
+    """
+    Turns the WAV of one part into a FLAC with exactly the same samples and removes the MP3 copy.
+    The old files go only after the new one was read back and compared. Returns the bytes freed.
+    """
+    wav, flac, part, mp3 = (stems_dir / f"{name}{end}" for end in (".wav", ".flac", ".flac.part", ".mp3"))
+    old = [f for f in (wav, mp3) if f.exists()]
+    before = sum(f.stat().st_size for f in old)
+    if wav.exists():
+        if sf.info(str(wav)).subtype != "PCM_16":
+            return 0
+        audio, sr = sf.read(str(wav), dtype="int16", always_2d=True)
+        try:
+            sf.write(str(part), audio, sr, subtype="PCM_16", format="FLAC")
+            check, check_sr = sf.read(str(part), dtype="int16", always_2d=True)
+            if check_sr != sr or not np.array_equal(audio, check):
+                raise RuntimeError(f"The smaller copy of {wav.name} is not identical, so the original was kept")
+            os.replace(part, flac)
+        finally:
+            part.unlink(missing_ok=True)
+        before -= flac.stat().st_size
+    elif not flac.exists():
+        return 0  # the MP3 is all there is
+    for f in old:
+        f.unlink()
+    return before
+
 
 def compute_waveform_peaks(audio: np.ndarray, num_bins: int = 600) -> List[float]:
     mono = audio.mean(axis=1) if audio.ndim == 2 else audio
@@ -256,18 +277,15 @@ def separate_stems_demucs(
         if progress_cb:
             progress_cb(
                 42 + (idx / len(stem_names)) * 10,
-                f"Збереження партії «{name}» (WAV + MP3)..."
-                if uk else f"Saving stem '{name}' (WAV + MP3)..."
+                f"Збереження партії «{name}»..."
+                if uk else f"Saving stem '{name}'..."
             )
         stem_audio = np.clip(sources_np[idx].T, -1.0, 1.0)  # (N, 2)
         rms = float(np.sqrt(np.mean(stem_audio ** 2)) + 1e-9)
         rms_db[name] = round(20.0 * math.log10(rms), 1)
         waveforms[name] = compute_waveform_peaks(stem_audio, 600)
 
-        out_wav = stems_dir / f"{name}.wav"
-        out_mp3 = stems_dir / f"{name}.mp3"
-        sf.write(str(out_wav), stem_audio, sr, subtype="PCM_16")
-        encode_mp3_for_web(out_wav, out_mp3)
+        sf.write(str(stems_dir / f"{name}.flac"), stem_audio, sr, subtype="PCM_16")
 
     if device == "cuda":
         torch.cuda.empty_cache()
@@ -669,7 +687,7 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
         # No drums in this song: take the pulse from the other stems
         y_rest = None
         for name in ("guitar", "piano", "bass", "other"):
-            wav = drums_wav.with_name(f"{name}.wav")
+            wav = stem_file(drums_wav.parent, name)
             if wav.exists():
                 y_stem, _ = librosa.load(str(wav), sr=sr, mono=True)
                 y_rest = y_stem if y_rest is None else y_rest + y_stem
@@ -831,7 +849,7 @@ def analyze_key(stems_dir: Path, stem_names: List[str]) -> str:
     y_mix = None
     sr = 22050
     for name in harmonic_names:
-        y, _ = librosa.load(str(stems_dir / f"{name}.wav"), sr=sr, mono=True)
+        y, _ = librosa.load(str(stem_file(stems_dir, name)), sr=sr, mono=True)
         weight = 1.2 if name in ("guitar", "piano") else 0.85
         y_mix = y * weight if y_mix is None else (y_mix + y * weight)
 
@@ -914,7 +932,7 @@ def analyze_chords(
     sr, hop = 22050, 512
 
     def _mix(names):
-        parts = [librosa.load(str(stems_dir / f"{n}.wav"), sr=sr, mono=True)[0] for n in names if n in stem_names]
+        parts = [librosa.load(str(stem_file(stems_dir, n)), sr=sr, mono=True)[0] for n in names if n in stem_names]
         size = max(map(len, parts), default=0)
         return sum((np.pad(y, (0, size - len(y))) for y in parts), np.zeros(size, dtype=np.float32))
 
@@ -1017,7 +1035,7 @@ def transcribe_melodic_stems(
                 if ui_lang == "uk" else f"Basic Pitch: transcribing notes & MIDI for '{sname}'..."
             )
         notes_by_stem[sname], engine = transcribe_stem_notes(
-            stems_dir / f"{sname}.wav", stem_role=sname, min_midi=lo, max_midi=hi
+            stem_file(stems_dir, sname), stem_role=sname, min_midi=lo, max_midi=hi
         )
     return notes_by_stem, engine
 
@@ -1038,7 +1056,7 @@ def retranscribe_project(
     )
     if progress_cb:
         progress_cb(70, "Аналіз ударних і долей..." if ui_lang == "uk" else "Analyzing drums and beats...")
-    drums, bpm, first_beat, beats = analyze_clean_drums(stems_dir / "drums.wav")
+    drums, bpm, first_beat, beats = analyze_clean_drums(stem_file(stems_dir, "drums"))
     if progress_cb:
         progress_cb(90, "Розпізнавання акордів..." if ui_lang == "uk" else "Finding the chords...")
     chords = analyze_chords(stems_dir, data["stems"], notes, beats, bpm, first_beat, data["duration"])
@@ -1091,7 +1109,7 @@ def run_full_pipeline(
     warnings: List[str] = []
     try:
         lyrics, detected_lang = transcribe_lyrics_whisper(
-            stems_dir / "vocals.wav",
+            stem_file(stems_dir, "vocals"),
             project_dir / "lyrics.lrc",
             model_size=whisper_model,
             language=language,
@@ -1110,7 +1128,7 @@ def run_full_pipeline(
             "Аналіз чистих ударних (Kick/Snare/Toms/Hi-Hat), BPM, тональності та акордів..."
             if uk else "Analyzing clean drums (Kick/Snare/Toms/Hi-Hat), BPM, musical key & chords..."
         )
-    drums_hits, bpm, first_beat, beats = analyze_clean_drums(stems_dir / "drums.wav")
+    drums_hits, bpm, first_beat, beats = analyze_clean_drums(stem_file(stems_dir, "drums"))
     chords = analyze_chords(stems_dir, stem_names, notes_by_stem, beats, bpm, first_beat, duration)
     musical_key = analyze_key(stems_dir, stem_names)
 

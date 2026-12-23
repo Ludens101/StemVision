@@ -356,6 +356,56 @@ class Projects(unittest.TestCase):
         with self.assertRaises(HTTPException):
             server.api_update_sections("nope", server.SectionsUpdate(sections=[]))
 
+    def stems_of(self, song, names=("bass", "drums")):
+        folder = self.dir / song / "stems"
+        folder.mkdir()
+        rng = np.random.default_rng(1)
+        audio = {n: rng.integers(-32768, 32768, (SR, 2), dtype=np.int16) for n in names}
+        for n, y in audio.items():
+            sf.write(str(folder / f"{n}.wav"), y, SR, subtype="PCM_16")
+            (folder / f"{n}.mp3").write_bytes(b"x" * 1000)
+        return folder, audio
+
+    def shrink(self):
+        done = threading.Event()
+        with mock.patch.dict(server.JOBS, clear=True):
+            job = server.api_shrink("en")["job_id"]
+            server.JOB_QUEUE.submit(done.set)
+            self.assertTrue(done.wait(20))
+            return dict(server.JOBS[job])
+
+    def test_shrinking_keeps_every_sample(self):
+        folder, audio = self.stems_of("aaaa")
+        self.assertGreater(server.api_list_projects()["projects"][1]["can_free"], 0)
+        self.assertEqual(self.shrink()["status"], "done")
+        self.assertEqual(sorted(f.name for f in folder.iterdir()), ["bass.flac", "drums.flac"])
+        for name, y in audio.items():
+            np.testing.assert_array_equal(sf.read(str(folder / f"{name}.flac"), dtype="int16")[0], y)
+            wav = server.api_export_wav("aaaa", name).body
+            np.testing.assert_array_equal(sf.read(io.BytesIO(wav), dtype="int16")[0], y)
+        self.assertEqual(server.api_stream_stem("aaaa", "bass").media_type, "audio/flac")
+        self.assertEqual(server.api_list_projects()["projects"][1]["can_free"], 0)
+        self.assertEqual(self.shrink()["message"], "Freed 0 MB.")
+
+    def test_originals_stay_when_a_copy_is_not_identical(self):
+        folder, audio = self.stems_of("aaaa")
+        before = {f.name: f.read_bytes() for f in folder.iterdir()}
+        read = sf.read
+
+        def damaged(path, *args, **kw):
+            y, sr = read(path, *args, **kw)
+            if str(path).endswith("bass.flac.part"):
+                y[500] += 1
+            return y, sr
+
+        with mock.patch.object(pipeline.sf, "read", damaged):
+            job = self.shrink()
+        self.assertEqual(job["status"], "done")
+        self.assertIn("1 files could not be shrunk", job["message"])
+        after = {f.name: f.read_bytes() for f in folder.iterdir()}
+        self.assertEqual(sorted(after), ["bass.mp3", "bass.wav", "drums.flac"])
+        self.assertEqual((after["bass.wav"], after["bass.mp3"]), (before["bass.wav"], before["bass.mp3"]))
+
     def test_download_name_is_safe(self):
         self.assertEqual(server._download_name("aaaa", "bass.wav"), "Пісня_ 1 - bass.wav")
 

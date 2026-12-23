@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 
-from pipeline import full_beats, get_ffmpeg_exe
+from pipeline import full_beats, get_ffmpeg_exe, stem_file
 
 SR = 44100
 
@@ -94,7 +94,7 @@ def make_backing_track(
             return None
         mix = np.zeros((size, 2), dtype=np.float32)
         for stem in stems:
-            y, _ = sf.read(str(project_dir / "stems" / f"{stem}.wav"), start=first, frames=size, dtype="float32", always_2d=True)
+            y, _ = sf.read(str(stem_file(project_dir / "stems", stem)), start=first, frames=size, dtype="float32", always_2d=True)
             mix[:len(y)] += y * gains[stem]
         if start > 0:
             mix[:len(fade)] *= fade

@@ -129,7 +129,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .editbar .btn.strong, .editbar .btn.strong:hover { background: var(--ink); border-color: var(--ink); color: var(--page); }
 .editbar .seg button { min-width: 34px; }
 .page:focus-visible { outline: none; }
-#againText { margin: 14px 0 18px; }
+#againText, #shrinkText { margin: 14px 0 18px; }
 #editWhat { min-width: 21ch; }
 #editTools { flex-wrap: wrap; gap: 8px 12px; }
 #undo, #redo { font-size: 18px; padding: 0 10px; }
@@ -270,7 +270,8 @@ legend { padding: 0 0 4px; font-size: 13px; }
 
 .drawer { margin: 0; height: 100dvh; max-height: none; width: min(460px, 100vw); border-width: 0 1px 0 0; border-radius: 0; }
 .drawer[open] { display: flex; flex-direction: column; gap: 14px; }
-.songs { overflow-y: auto; margin: 0 -20px -20px; flex: 1; }
+.songs { overflow-y: auto; margin: 0 -20px; flex: 1; }
+.disk { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; color: var(--dim); font-size: 13px; }
 .song-row { display: flex; align-items: center; gap: 8px; padding: 0 14px 0 20px; border-top: 1px solid var(--deep); min-height: 58px; }
 .song-row.current { background: var(--well); }
 .song-row .open { flex: 1; min-width: 0; background: none; border: 0; text-align: left; padding: 9px 0; display: grid; gap: 2px; }

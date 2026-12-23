@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Annotated, Callable, Dict, List, Literal, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
+import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +39,8 @@ from pipeline import (
     midi_to_name,
     retranscribe_project,
     run_full_pipeline,
+    shrink_stem,
+    stem_file,
     write_json_atomic,
     write_midi_files,
 )
@@ -188,6 +191,14 @@ def _project_summary(meta_file: Path) -> Dict:
     return summary
 
 
+def _disk_use(pdir: Path) -> Dict:
+    """Bytes on disk, and roughly how many of them shrinking would free."""
+    sizes = {f: f.stat().st_size for f in pdir.rglob("*") if f.is_file()}
+    wav = sum(n for f, n in sizes.items() if f.suffix == ".wav")
+    mp3 = sum(n for f, n in sizes.items() if f.suffix == ".mp3")
+    return {"size": sum(sizes.values()), "can_free": round(wav * 0.7 + mp3) if wav else 0}
+
+
 @app.get("/api/projects")
 def api_list_projects():
     items = []
@@ -195,7 +206,7 @@ def api_list_projects():
         if meta_file.parent.name.startswith("."):
             continue
         try:
-            items.append(_project_summary(meta_file))
+            items.append({**_project_summary(meta_file), **_disk_use(meta_file.parent)})
         except Exception as e:
             print(f"[Skipping unreadable project {meta_file.parent.name}]: {e}")
     items.sort(key=lambda x: x["created_at"], reverse=True)
@@ -306,7 +317,7 @@ def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = T
         raise HTTPException(status_code=404, detail="Project not found")
     _refuse_if_busy(pid)
     data = json.loads(meta_file.read_text(encoding="utf-8"))
-    missing = [s for s in data["stems"] if not (pdir / "stems" / f"{s}.wav").exists()]
+    missing = [s for s in data["stems"] if not stem_file(pdir / "stems", s).exists()]
     if missing:
         raise HTTPException(status_code=409, detail=f"Saved audio is missing: {', '.join(missing)}")
 
@@ -331,6 +342,33 @@ def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = T
         "Очікує в черзі..." if ui_lang == "uk" else "Waiting in the queue...",
         _work,
     )
+    return {"job_id": job_id}
+
+
+@app.post("/api/shrink")
+def api_shrink(ui_lang: str = "en"):
+    """Stores the audio of all saved songs as FLAC. Runs in the queue, so never while a song is analyzed."""
+    if any(j["kind"] == "shrink" and j["status"] in ("queued", "running") for j in list(JOBS.values())):
+        raise HTTPException(status_code=409, detail="This is already running")
+    uk = ui_lang == "uk"
+
+    def _work(progress):
+        stems = [(p.parent, p.stem) for p in sorted(PROJECTS_DIR.glob("*/stems/*.wav")) if not p.parts[-3].startswith(".")]
+        freed, failed = 0, 0
+        for i, (folder, name) in enumerate(stems):
+            progress(3 + 96 * i / len(stems), f"Зменшення файлів, {i + 1} з {len(stems)}..." if uk else f"Shrinking files, {i + 1} of {len(stems)}...")
+            try:
+                freed += shrink_stem(folder, name)
+            except Exception as e:  # in use, deleted meanwhile, disk full: that file stays as it is
+                print(f"[Not shrunk: {folder.parent.name}/{name}]: {e}")
+                failed += 1
+        done = f"Звільнено {freed / 1e6:.0f} МБ." if uk else f"Freed {freed / 1e6:.0f} MB."
+        if failed:
+            done += f" Не вдалося зменшити файлів: {failed}. Вони лишилися як були." if uk else f" {failed} files could not be shrunk and were left as they were."
+        progress(99, done)
+
+    job_id = uuid.uuid4().hex[:12]
+    _start_job(job_id, "", "shrink", "", ui_lang, "Очікує в черзі..." if uk else "Waiting in the queue...", _work)
     return {"job_id": job_id}
 
 
@@ -520,7 +558,7 @@ def api_reanalyze_drums(project_id: str):
     pid = _safe_id(project_id)
     pdir = PROJECTS_DIR / pid
     meta_file = pdir / "analysis.json"
-    drums_wav = pdir / "stems" / "drums.wav"
+    drums_wav = stem_file(pdir / "stems", "drums")
     if not meta_file.exists() or not drums_wav.exists():
         raise HTTPException(status_code=404, detail="Project or drums stem not found")
     drums_hits, bpm, first_beat, beats = analyze_clean_drums(drums_wav)
@@ -546,12 +584,10 @@ def _download_name(pid: str, suffix: str) -> str:
 def api_stream_stem(project_id: str, stem_name: str):
     pid = _safe_id(project_id)
     sname = _safe_stem(stem_name)
-    mp3 = PROJECTS_DIR / pid / "stems" / f"{sname}.mp3"
-    wav = PROJECTS_DIR / pid / "stems" / f"{sname}.wav"
-    if mp3.exists():
-        return FileResponse(str(mp3), media_type="audio/mpeg")
-    if wav.exists():
-        return FileResponse(str(wav), media_type="audio/wav")
+    for end, kind in ((".mp3", "audio/mpeg"), (".flac", "audio/flac"), (".wav", "audio/wav")):
+        path = PROJECTS_DIR / pid / "stems" / f"{sname}{end}"
+        if path.exists():
+            return FileResponse(str(path), media_type=kind)
     raise HTTPException(status_code=404, detail="Stem audio not found")
 
 
@@ -559,10 +595,19 @@ def api_stream_stem(project_id: str, stem_name: str):
 def api_export_wav(project_id: str, stem_name: str):
     pid = _safe_id(project_id)
     sname = _safe_stem(stem_name)
-    wav = PROJECTS_DIR / pid / "stems" / f"{sname}.wav"
-    if not wav.exists():
+    path = stem_file(PROJECTS_DIR / pid / "stems", sname)
+    if not path.exists():
         raise HTTPException(status_code=404, detail="WAV not found")
-    return FileResponse(str(wav), media_type="audio/wav", filename=_download_name(pid, f"{sname}.wav"))
+    name = _download_name(pid, f"{sname}.wav")
+    if path.suffix == ".wav":
+        return FileResponse(str(path), media_type="audio/wav", filename=name)
+    audio, sr = sf.read(str(path), dtype="int16", always_2d=True)
+    wav = io.BytesIO()
+    sf.write(wav, audio, sr, subtype="PCM_16", format="WAV")
+    return Response(
+        wav.getvalue(), media_type="audio/wav",
+        headers={"Content-Disposition": f"attachment; filename*=utf-8''{quote(name)}"},
+    )
 
 
 @app.get("/api/projects/{project_id}/export/midi/{stem_name}")
@@ -617,7 +662,7 @@ def api_backing_track(project_id: str, order: BackingTrack):
         raise HTTPException(status_code=400, detail="Choose at least one part")
     if min(order.end if order.end is not None else data["duration"], data["duration"]) - order.start < 0.2:
         raise HTTPException(status_code=400, detail="This stretch is too short")
-    missing = [s for s in gains if not (pdir / "stems" / f"{s}.wav").exists()]
+    missing = [s for s in gains if not stem_file(pdir / "stems", s).exists()]
     if missing:
         raise HTTPException(status_code=409, detail=f"Saved audio is missing: {', '.join(missing)}")
 

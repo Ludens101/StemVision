@@ -163,6 +163,7 @@
     <div class="dlg-head"><h2 data-t="library"></h2><button class="btn" data-close data-t="close"></button></div>
     <input type="search" id="search" data-t-placeholder="search" />
     <div class="songs" id="songs"></div>
+    <div class="disk"><span id="diskUse"></span><button class="btn" id="shrinkBtn" aria-haspopup="dialog" data-t="shrink"></button></div>
   </dialog>
 
   <dialog id="newDlg">
@@ -267,6 +268,12 @@
       <label class="check"><input type="checkbox" id="chordAll" /><span id="chordAllText"></span></label>
       <div class="dlg-foot"><button type="button" class="btn" id="chordRemove" data-t="chordRemove"></button><button type="submit" class="btn lit big" data-t="save"></button></div>
     </form>
+  </dialog>
+
+  <dialog id="shrinkDlg">
+    <div class="dlg-head"><h2 data-t="shrink"></h2><button class="btn" data-close data-t="cancel"></button></div>
+    <p id="shrinkText"></p>
+    <div class="dlg-foot"><button class="btn lit" id="shrinkGo" data-t="shrinkGo"></button></div>
   </dialog>
 
   <dialog id="againDlg">

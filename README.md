@@ -22,6 +22,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
 - **Transcribe again**: rewrites the notes, drums, beats and chords of a saved song from its separated audio in seconds, without touching the lyrics. Notes and chords you edited by hand can be kept. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
 - **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits can be corrected the same way.
+- **Compact songs**: audio is stored as FLAC, about a quarter of the size with identical sound. *Library → Make songs smaller* converts songs saved by earlier versions, and checks every file before the original goes.
 - **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
 
 The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also under *More*).

@@ -1047,6 +1047,7 @@ $('backingForm').onsubmit = async (e) => {
 // ---------------------------------------------------------------- library
 
 let songs = [];
+const megabytes = (bytes) => (bytes >= 1e9 ? t('gb', { n: (bytes / 1e9).toFixed(1) }) : t('mb', { n: Math.round(bytes / 1e6) }));
 async function loadSongs() {
   songs = (await api('/api/projects')).projects;
   showSongs();
@@ -1069,9 +1070,13 @@ function showSongs() {
     return h('div', { className: `song-row${s.id === project?.id ? ' current' : ''}` },
       h('button', { className: 'open', title: s.filename, onclick: () => { $('libraryDlg').close(); openProject(s.id); } },
         h('strong', {}, nameOf(s)),
-        h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name].filter(Boolean).join(' · '))),
+        h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name, megabytes(s.size)].filter(Boolean).join(' · '))),
       actions);
   }));
+  const total = (key) => songs.reduce((n, s) => n + s[key], 0), free = total('can_free');
+  $('diskUse').textContent = songs.length ? t('diskUse', { size: megabytes(total('size')) }) : '';
+  $('shrinkBtn').hidden = !free || [...jobs.values()].some((j) => j.kind === 'shrink');
+  $('shrinkText').textContent = t('shrinkText', { size: megabytes(free) });
   if (!found.length) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
 }
 function showName() {
@@ -1129,7 +1134,11 @@ let file = null;
 function chooseFile(f) { file = f || null; $('fileName').textContent = file ? file.name : t('pickFile'); $('startBtn').disabled = !file; }
 function openNew(f) { chooseFile(f); $('file').value = ''; if (!$('newDlg').open) $('newDlg').showModal(); }
 
-const jobName = ({ name, projectId }) => { const song = songs.find((s) => s.id === projectId); return song ? nameOf(song) : songName(name); };
+const jobName = ({ name, projectId, kind }) => {
+  if (kind === 'shrink') return t('shrinkName');
+  const song = songs.find((s) => s.id === projectId);
+  return song ? nameOf(song) : songName(name);
+};
 function showJob(id, change) {
   const job = jobs.get(id);
   if (!job) return;
@@ -1171,7 +1180,7 @@ function analyze(f) {
 
 function trackJob({ job_id: id, filename: name, kind, project_id }) {
   jobs.set(id, {
-    name, projectId: project_id,
+    name, kind, projectId: project_id,
     cancel: () => { showJob(id, { cancelling: true }); api(`/api/jobs/${id}/cancel`, { method: 'POST' }).catch(() => showJob(id, { cancelling: false })); },
   });
   showJob(id, { message: '', progress: 2 });
@@ -1185,7 +1194,8 @@ function trackJob({ job_id: id, filename: name, kind, project_id }) {
     if (job.status === 'done') {
       dropJob(id);
       loadSongs().catch(() => {});
-      if (kind === 'retranscribe') updated(project_id, name);
+      if (kind === 'shrink') toast(job.message);
+      else if (kind === 'retranscribe') updated(project_id, name);
       else if (!project || !engine.playing) openProject(id);
       else toast(t('ready', { name: songName(name) }), t('open'), () => openProject(id));
     } else if (job.status === 'error') {
@@ -1370,6 +1380,11 @@ $('perBar').onclick = (e) => { const n = Number(e.target.dataset.n); if (n) barS
 $('barLeft').onclick = () => barSetting((s) => { s.phase = (grid.phase + grid.perBar - 1) % grid.perBar; });
 $('barRight').onclick = () => barSetting((s) => { s.phase = (grid.phase + 1) % grid.perBar; });
 $('againBtn').onclick = $('updateBtn').onclick = retranscribe;
+$('shrinkBtn').onclick = () => $('shrinkDlg').showModal();
+$('shrinkGo').onclick = async () => {
+  $('shrinkDlg').close();
+  try { trackJob({ ...(await api(`/api/shrink?ui_lang=${lang}`, { method: 'POST' })), kind: 'shrink' }); showSongs(); } catch (err) { toast(t('error', { msg: err.message })); }
+};
 $('againKeep').onclick = () => startAgain(true);
 $('againReplace').onclick = () => startAgain(false);
 $('editNotesBtn').onclick = startEditing;
