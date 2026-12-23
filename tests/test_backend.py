@@ -14,6 +14,7 @@ import soundfile as sf
 from fastapi import HTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import backing
 import pipeline
 import server
 
@@ -78,6 +79,13 @@ class Midi(unittest.TestCase):
         waltz = self.read(pipeline.build_midi(self.song(), "bass", 3, self.beats[0])).get_downbeats()
         self.assertLess(np.abs(waltz - self.beats[33]).min(), 0.003)
 
+    def test_transposing(self):
+        mid = self.read(pipeline.build_midi(self.song(key="F# minor"), "bass", 4, None, -3))
+        self.assertEqual([n.pitch for n in mid.instruments[0].notes[:5]], [37, 38, 39, 40, 41])
+        self.assertEqual(mid.key_signature_changes[0].key_number, 12 + 3)  # D sharp minor
+        drums = self.read(pipeline.build_midi(self.song(drums={"kick": [1.0]}), "drums", 4, None, 5))
+        self.assertEqual([n.pitch for n in drums.instruments[0].notes], [36])
+
     def test_song_without_beats_uses_its_bpm(self):
         mid = self.read(pipeline.build_midi(self.song(beats=[], bpm=90.0, first_beat=0.0), "bass"))
         self.assertAlmostEqual(mid.get_tempo_changes()[1][0], 90, places=1)
@@ -133,6 +141,67 @@ class Chords(unittest.TestCase):
             got = pipeline.analyze_chords(Path(d), ["guitar", "bass"], {}, [], 120.0, 0.0, 5.0)
             self.assertEqual(got, [{"chord": "N.C.", "start": 0, "end": 5}])
             self.assertEqual(pipeline.analyze_chords(Path(d), ["drums"], {}, [], 120.0, 0.0, 5.0), [])
+
+
+class Backing(unittest.TestCase):
+    """Guitar at 440 Hz with a hit every beat of a 120 BPM song, bass at 110 Hz."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "stems").mkdir()
+        t = np.arange(10 * SR) / SR
+        self.hits = [0.5 + 0.5 * i for i in range(19)]
+        decay = np.exp(-20 * ((t - 0.5) % 0.5)) * (t >= 0.5)
+        for stem, y in (("guitar", 0.4 * np.sin(2 * np.pi * 440 * t) * decay), ("bass", 0.3 * np.sin(2 * np.pi * 110 * t))):
+            sf.write(str(self.dir / "stems" / f"{stem}.wav"), np.stack([y, y], axis=1), SR, subtype="PCM_16")
+        self.data = {"filename": "x.mp3", "duration": 10.0, "bpm": 120.0, "beats": self.hits, "stems": ["guitar", "bass"]}
+
+    def make(self, name="a.wav", **kw):
+        out = self.dir / name
+        backing.make_backing_track(self.dir, self.data, out, **{"gains": {"guitar": 1.0}, **kw})
+        y, sr = sf.read(str(out), always_2d=True)
+        self.assertEqual(sr, SR)
+        return y[:, 0]
+
+    def loudest_pitch(self, y):
+        return np.abs(np.fft.rfft(y)).argmax() * SR / len(y)
+
+    def test_left_out_parts_are_silent_and_the_rest_is_exact(self):
+        bass, _ = sf.read(str(self.dir / "stems" / "bass.wav"))
+        np.testing.assert_allclose(self.make(gains={"bass": 0.5, "guitar": 0}), bass[:, 0] * 0.5, atol=1e-4)
+
+    def test_speed_keeps_pitch_and_timing(self):
+        for speed, semitones in ((0.4, 0), (0.75, 0), (1.25, 0), (1, -5), (1, 4), (0.75, 3)):
+            y = self.make(speed=speed, transpose=semitones)
+            self.assertEqual(len(y), round(10 * SR / speed))
+            pitch = 440 * 2 ** (semitones / 12)
+            self.assertAlmostEqual(self.loudest_pitch(y) / pitch, 1, delta=0.015)  # a quarter of a semitone
+            for hit in self.hits[2:16:4]:  # loud right after each hit, quiet right before it
+                at = int(hit / speed * SR)
+                near = np.abs(y[at - 8820:at + 8820]).reshape(-1, 441).max(axis=1)  # 10 ms steps, 200 ms each way
+                rise = (int(np.argmax(np.diff(np.log(near + 0.02)))) + 1 - 20) * 10
+                self.assertLessEqual(abs(rise), 20, f"{speed} {hit}")
+
+    def test_count_in_and_clicks(self):
+        beats = pipeline.full_beats(self.data)
+        lead, marks = backing.click_times(beats, 1, 4, 0.5, 10, 1, "count")
+        self.assertAlmostEqual(lead, 2)
+        self.assertEqual([(round(t, 3), a) for t, a in marks], [(0, True), (0.5, False), (1, False), (1.5, False)])
+        lead, marks = backing.click_times(beats, 1, 4, 1.5, 3.5, 0.5, "all")  # from beat 3 of a bar, half speed
+        self.assertAlmostEqual(lead, 4)
+        self.assertEqual([round(t, 3) for t, _ in marks], [0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([i for i, (_, a) in enumerate(marks) if a], [2, 6])
+        self.assertEqual(backing.click_times(beats, 1, 4, 0, 10, 1, "none"), (0, []))
+        y = self.make(gains={"bass": 0.0001}, clicks="count", downbeat=0.5, start=0.5, end=2.5)
+        self.assertEqual(len(y), 4 * SR)
+        self.assertGreater(np.abs(y[:200]).max(), 0.3)
+
+    def test_mp3_of_a_stretch_never_clips(self):
+        y = self.make("a.mp3", gains={"guitar": 2.0, "bass": 2.0}, start=2.0, end=6.0, clicks="all")
+        self.assertLessEqual(np.abs(y).max(), 1.02)
+        self.assertAlmostEqual(len(y) / SR, 6, delta=0.1)
 
 
 class Projects(unittest.TestCase):
@@ -211,6 +280,24 @@ class Projects(unittest.TestCase):
         midi = pretty_midi.PrettyMIDI(str(self.dir / "aaaa" / "midi" / "bass.mid"))
         self.assertEqual([n.pitch for n in midi.instruments[0].notes], [30, 42])
 
+    def test_edited_drums(self):
+        meta, old = self.melodic_song()
+        answer = server.api_update_drums("aaaa", server.DrumsUpdate(drums={"kick": [2.0, 1.0], "hihat": [0.5]}))
+        saved = json.loads(meta.read_text(encoding="utf-8"))
+        self.assertEqual(saved["drums"], {"kick": [1.0, 2.0], "snare": [], "toms": [], "hihat": [0.5]})
+        self.assertEqual((saved["notes"]["bass"], answer["edited_parts"], "drums" in answer["midi_files"]), (old, ["drums"], True))
+        for bad in ({"cowbell": [1]}, {"kick": [-1]}, {"kick": [float("nan")]}):
+            with self.assertRaises(ValueError):
+                server.DrumsUpdate(drums=bad)
+        with mock.patch.dict(server.JOBS, {"x": {"project_id": "aaaa", "status": "running"}}), self.assertRaises(HTTPException):
+            server.api_update_drums("aaaa", server.DrumsUpdate(drums={}))
+        (self.dir / "aaaa" / "stems").mkdir()
+        (self.dir / "aaaa" / "stems" / "drums.wav").touch()
+        with mock.patch.object(server, "analyze_clean_drums", return_value=({"kick": [3.0]}, 90, 0, [])):
+            server.api_reanalyze_drums("aaaa")
+        saved = json.loads(meta.read_text(encoding="utf-8"))
+        self.assertEqual((saved["drums"], saved["edited_parts"]), ({"kick": [3.0]}, []))
+
     def test_bad_note_edits_change_nothing(self):
         meta, _ = self.melodic_song()
         before = meta.read_text(encoding="utf-8")
@@ -229,11 +316,12 @@ class Projects(unittest.TestCase):
             (self.dir / "aaaa" / "stems" / f"{stem}.wav").touch()
         mine = server.Note(midi=42, start=2, end=2.5, edited=True)
         server.api_update_notes("aaaa", "bass", server.NotesUpdate(notes=[mine]))
+        server.api_update_drums("aaaa", server.DrumsUpdate(drums={"kick": [1.5]}))
         new = [{"midi": 50, "start": 3.0, "end": 4.0, "velocity": 90}]
         fresh = {"notes": {"guitar": new, "bass": new}, "drums": {}, "bpm": 90, "first_beat": 0, "beats": [], "chords": []}
         chord = {"chord": "F#m7", "start": 0, "end": 4}
         server.api_update_chords("aaaa", server.ChordsUpdate(chords=[chord]))
-        for keep, bass, edited in ((True, 42, ["bass"]), (False, 50, [])):
+        for keep, bass, edited in ((True, 42, ["bass", "drums"]), (False, 50, [])):
             done = threading.Event()
             with mock.patch.dict(server.JOBS, clear=True), mock.patch.object(server, "retranscribe_project", return_value=fresh):
                 server.api_retranscribe("aaaa", "en", keep)
@@ -242,6 +330,7 @@ class Projects(unittest.TestCase):
             saved = json.loads(meta.read_text(encoding="utf-8"))
             self.assertEqual([saved["notes"][p][0]["midi"] for p in ("guitar", "bass")], [50, bass])
             self.assertEqual((saved["edited_parts"], saved["bpm"]), (edited, 90))
+            self.assertEqual(saved["drums"].get("kick"), [1.5] if keep else None)
             self.assertEqual((saved["chords"], saved["chords_edited"]), ([chord], True) if keep else ([], False))
 
     def test_chord_names_are_checked(self):

@@ -148,6 +148,17 @@ export function splitChord(label) {
   return m && { root: m[1], type: m[2] };
 }
 
+/** A copy of a song some semitones higher or lower. Drums, lyrics and all times stay the same. */
+export function transposeSong(song, semitones) {
+  if (!semitones) return song;
+  const up = (name) => name.replace(/^[A-G]#?/, (root) => ROOTS[mod(ROOTS.indexOf(root) + semitones, 12)]);
+  return {
+    ...song, key: up(song.key || ''),
+    notes: Object.fromEntries(Object.entries(song.notes || {}).map(([p, notes]) => [p, notes.map((n) => ({ ...n, midi: n.midi + semitones }))])),
+    chords: (song.chords || []).map((c) => ({ ...c, chord: up(c.chord) })),
+  };
+}
+
 // ---------------------------------------------------------------- notes
 
 /**

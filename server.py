@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -18,14 +19,16 @@ import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Annotated, Callable, Dict, List, Literal, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, model_validator
 
+from backing import make_backing_track
 from pipeline import (
     BASE_DIR,
     analyze_clean_drums,
@@ -312,8 +315,10 @@ def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = T
 
         def _merge(saved: Dict) -> Dict:
             edited = saved.get("edited_parts", []) if keep_edited else []
-            notes = {**fresh["notes"], **{part: saved["notes"][part] for part in edited}}
+            notes = {**fresh["notes"], **{part: saved["notes"][part] for part in edited if part != "drums"}}
             merged = {**fresh, "notes": notes, "edited_parts": edited, "chords_edited": False}
+            if "drums" in edited:
+                merged["drums"] = saved["drums"]
             if keep_edited and saved.get("chords_edited"):
                 merged |= {"chords": saved["chords"], "chords_edited": True}
             return merged
@@ -467,6 +472,30 @@ def api_update_notes(project_id: str, part: str, payload: NotesUpdate):
     return {"midi_files": data["midi_files"], "edited_parts": data["edited_parts"]}
 
 
+HitTimes = List[Annotated[float, Field(ge=0, allow_inf_nan=False)]]
+
+
+class DrumsUpdate(BaseModel):
+    drums: Dict[Literal["kick", "snare", "toms", "hihat"], Annotated[HitTimes, Field(max_length=50000)]]
+
+
+@app.post("/api/projects/{project_id}/drums")
+def api_update_drums(project_id: str, payload: DrumsUpdate):
+    """Replaces all drum hits with the ones edited in the browser."""
+    pid = _safe_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    if not (pdir / "analysis.json").exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    drums = {piece: sorted(payload.drums.get(piece, [])) for piece in ("kick", "snare", "toms", "hihat")}
+
+    def _merge(saved: Dict) -> Dict:
+        _refuse_if_busy(pid)  # a running transcription would overwrite these hits when it ends
+        return {"drums": drums, "edited_parts": sorted({*saved.get("edited_parts", []), "drums"})}
+
+    data = _update_project(pdir, _merge)
+    return {"midi_files": data["midi_files"], "edited_parts": data["edited_parts"]}
+
+
 class Chord(BaseModel):
     chord: str = Field(pattern=r"^(N\.C\.|[A-G]#?(m|5|7|m7|maj7|6|m6|sus2|sus4|add9|dim|aug|m7b5)?)$")
     start: float = Field(ge=0, allow_inf_nan=False)
@@ -496,7 +525,10 @@ def api_reanalyze_drums(project_id: str):
         raise HTTPException(status_code=404, detail="Project or drums stem not found")
     drums_hits, bpm, first_beat, beats = analyze_clean_drums(drums_wav)
     return JSONResponse(_update_project(
-        pdir, lambda _: {"drums": drums_hits, "bpm": bpm, "first_beat": first_beat, "beats": beats}
+        pdir, lambda saved: {
+            "drums": drums_hits, "bpm": bpm, "first_beat": first_beat, "beats": beats,
+            "edited_parts": [p for p in saved.get("edited_parts", []) if p != "drums"],
+        }
     ))
 
 
@@ -539,6 +571,7 @@ def api_export_midi(
     stem_name: str,
     per_bar: int = Query(4, ge=2, le=7),
     downbeat: Optional[float] = Query(None, ge=0, allow_inf_nan=False),
+    transpose: int = Query(0, ge=-12, le=12),
 ):
     """Built on request, so the bars match the ones on screen: `downbeat` is the time of any bar line."""
     pid = _safe_id(project_id)
@@ -550,12 +583,61 @@ def api_export_midi(
     if sname not in data.get("midi_files", []):
         raise HTTPException(status_code=404, detail="MIDI not found")
     buf = io.BytesIO()
-    build_midi(data, sname, per_bar, downbeat).save(file=buf)
-    name = quote(_download_name(pid, f"{sname}.mid"))
+    build_midi(data, sname, per_bar, downbeat, transpose).save(file=buf)
+    key = f", {transpose:+d}" if transpose and sname != "drums" else ""
+    name = quote(_download_name(pid, f"{sname}{key}.mid"))
     return Response(
         buf.getvalue(), media_type="audio/midi",
         headers={"Content-Disposition": f"attachment; filename*=utf-8''{name}"},
     )
+
+
+class BackingTrack(BaseModel):
+    gains: Dict[str, float]  # part -> volume; parts that are missing or 0 are left out
+    speed: float = Field(1.0, ge=0.3, le=1.5)
+    transpose: int = Field(0, ge=-12, le=12)  # semitones, drums excepted
+    start: float = Field(0.0, ge=0, allow_inf_nan=False)
+    end: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    clicks: Literal["none", "count", "all"] = "none"
+    per_bar: int = Field(4, ge=2, le=7)
+    downbeat: Optional[float] = Field(None, ge=0, allow_inf_nan=False)
+    format: Literal["mp3", "wav"] = "mp3"
+
+
+@app.post("/api/projects/{project_id}/export/backing")
+def api_backing_track(project_id: str, order: BackingTrack):
+    pid = _safe_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    meta_file = pdir / "analysis.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    gains = {s: min(2.0, order.gains[s]) for s in data["stems"] if order.gains.get(s, 0) > 0}
+    if not gains:
+        raise HTTPException(status_code=400, detail="Choose at least one part")
+    if min(order.end if order.end is not None else data["duration"], data["duration"]) - order.start < 0.2:
+        raise HTTPException(status_code=400, detail="This stretch is too short")
+    missing = [s for s in gains if not (pdir / "stems" / f"{s}.wav").exists()]
+    if missing:
+        raise HTTPException(status_code=409, detail=f"Saved audio is missing: {', '.join(missing)}")
+
+    folder = Path(tempfile.mkdtemp(prefix="stemvision-"))
+    clean_up = BackgroundTask(shutil.rmtree, folder, ignore_errors=True)
+    out = folder / f"track.{order.format}"
+    try:
+        make_backing_track(
+            pdir, data, out, gains, order.speed, order.start, order.end, order.clicks, order.per_bar, order.downbeat,
+            order.transpose)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    left_out = [s for s in data["stems"] if s not in gains]
+    what = f"without {', '.join(left_out)}" if len(left_out) < len(gains) else ", ".join(gains)
+    speed = f", {round(order.speed * 100)}%" if order.speed != 1 else ""
+    speed += f", {order.transpose:+d}" if order.transpose else ""
+    return FileResponse(
+        str(out), media_type="audio/mpeg" if order.format == "mp3" else "audio/wav",
+        filename=_download_name(pid, f"{what if left_out else 'all parts'}{speed}.{order.format}"), background=clean_up)
 
 
 @app.get("/api/projects/{project_id}/export/lrc")

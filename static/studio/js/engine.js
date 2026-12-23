@@ -36,7 +36,7 @@ export class Engine {
     Object.assign(this, { onEnded, onPeaks, onSpeed });
     this.ctx = null; this.node = null;
     this.ready = false; this.playing = false;
-    this.speed = 1; this.volume = 1; this.sinkId = '';
+    this.speed = 1; this.semitones = 0; this.volume = 1; this.sinkId = '';
     this.gains = {}; this.loop = null; this.beats = []; this.perBar = 4; this.clickOn = false;
     this.countIn = false; this.counted = null; // clicks heard so far of a running count-in, else null
     this.trainer = null; this.passes = 0; // speed trainer { to, step, every }, and loop passes played with it
@@ -145,6 +145,7 @@ export class Engine {
         this.onPeaks(data.peaks);
       };
       this.#send({ type: 'rate', value: this.speed });
+      this.setPitch(this.semitones);
       this.#send({ type: 'click', on: this.clickOn });
       if (this.sinkId) await this.setSink(this.sinkId).catch(() => {});
     })();
@@ -192,6 +193,8 @@ export class Engine {
     this.#send({ type: 'rate', value: v });
     this.#sendLoop(); // its count-in follows the speed
   }
+  /** Plays everything but the drums higher or lower. */
+  setPitch(semitones) { this.semitones = semitones; this.#send({ type: 'pitch', ratio: 2 ** (semitones / 12) }); }
   setGain(name, value) { this.gains[name] = value; this.#send({ type: 'gain', name, value }); }
   setVolume(v) { this.volume = v; this.master?.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015); }
   setLoop(loop) { this.loop = loop; this.passes = 0; this.#sendLoop(); }

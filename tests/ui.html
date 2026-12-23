@@ -4,9 +4,10 @@
 <pre id="result">running</pre>
 <script type="module">
 // Tests of the studio's music logic. test_frontend.py runs this page in a hidden browser.
-import { History, holdPlaces, joined, moveChord, moveTo, putChord, putNote, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
+import { History, holdPlaces, joined, moveChord, moveTo, putChord, putHit, putNote, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
 import { layout, noteAt } from '/static/studio/js/live.js';
-import { Grid, TUNINGS, detectTuning, fingering, mergeRepeats, quantize } from '/static/studio/js/music.js';
+import { buildMusicXml } from '/static/studio/js/musicxml.js';
+import { Grid, Key, TUNINGS, detectTuning, fingering, mergeRepeats, quantize, transposeSong } from '/static/studio/js/music.js';
 
 const N = (midi, start, end, more) => ({ midi, start, end, velocity: 90, ...more });
 const same = (got, want) => {
@@ -17,7 +18,74 @@ const grid = new Grid({ bpm: 120, duration: 20, beats: Array.from({ length: 40 }
 const std = TUNINGS.guitar.std;
 const tab = (notes) => fingering(quantize(mergeRepeats(notes, 0.5), grid, true), std, 'auto');
 
+/** Reads a MusicXML file back, strictly: checks the order of elements and that every voice fills its bar. */
+const ORDER = {
+  note: 'chord pitch unpitched rest duration tie instrument voice type dot stem notehead staff notations lyric',
+  attributes: 'divisions key time staves clef staff-details', harmony: 'root kind degree offset staff', direction: 'direction-type offset staff sound',
+  'score-partwise': 'work identification part-list part', 'score-part': 'part-name score-instrument midi-instrument', clef: 'sign line clef-octave-change',
+};
+function readXml(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error(doc.querySelector('parsererror').textContent);
+  for (const [tag, order] of Object.entries(ORDER)) for (const el of doc.getElementsByTagName(tag)) {
+    const at = [...el.children].map((c) => order.split(' ').indexOf(c.tagName));
+    if (at.includes(-1) || at.some((x, i) => i && x < at[i - 1])) throw new Error(`${tag}: ${[...el.children].map((c) => c.tagName)}`);
+  }
+  const num = (el, sel) => Number(el.querySelector(sel)?.textContent ?? 0);
+  const types = { whole: 16, half: 8, quarter: 4, eighth: 2, '16th': 1 };
+  return [...doc.getElementsByTagName('part')].map((part) => {
+    const size = num(part, 'beats') * 4, notes = [], open = new Map(), harmony = [], lyrics = [];
+    [...part.children].forEach((bar, b) => {
+      let q = 0, start = 0;
+      for (const el of bar.children) {
+        if (el.tagName === 'harmony') harmony.push([b * size + q + num(el, 'offset'), el.querySelector('root-step').textContent + '#'.repeat(num(el, 'root-alter')) + el.querySelector('kind').getAttribute('text')]);
+        if (el.tagName === 'backup') { same(q, size); q -= num(el, 'duration'); same(q, 0); }
+        if (el.tagName !== 'note') continue;
+        const len = num(el, 'duration'), type = el.querySelector('type');
+        if (type) same(types[type.textContent] * (el.querySelector('dot') ? 1.5 : 1), len);
+        if (!el.querySelector('chord')) { start = q; q += len; }
+        if (el.querySelector('lyric')) lyrics.push([b * size + start, el.querySelector('lyric text').textContent]);
+        if (el.querySelector('rest')) continue;
+        const staff = num(el, 'staff') || 1, step = el.querySelector('step')?.textContent;
+        const midi = step ? { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }[step] + num(el, 'alter') + 12 * (num(el, 'octave') + 1) : el.querySelector('instrument').id.split('-')[1];
+        const ties = [...el.querySelectorAll('tie')].map((x) => x.getAttribute('type')), id = `${staff} ${midi}`;
+        const note = { q: b * size + start, end: b * size + start + len, midi, staff, string: num(el, 'string'), fret: num(el, 'fret') };
+        if (ties.includes('stop')) { const from = open.get(id); same(from.end, note.q); from.end = note.end; if (!ties.includes('start')) open.delete(id); }
+        else { notes.push(note); if (ties.includes('start')) open.set(id, note); }
+      }
+      same(q, size);
+    });
+    same(open.size, 0);
+    return { notes, harmony, lyrics, bars: part.children.length };
+  });
+}
+
 const tests = {
+  'the MusicXML file holds the same music as the screen'() {
+    const raw = [N(40, 0, 0.9), N(47, 0, 0.9), N(64, 1.125, 3.6), N(61, 5, 5.12), N(45, 7.75, 8.6)], notes = quantize(raw, grid, false), frets = tab(raw);
+    const words = [{ start: 0.02, word: 'R&B' }, { start: 1.1, word: '<go>' }, { start: 4.0, word: 'far' }];
+    const [guitar, drums, piano] = readXml(buildMusicXml({
+      title: 'A & <B>', artist: 'Ї', date: '2026-01-01', grid, key: new Key('E minor'), bpm: 120, sections: [{ start: 2, name: 'Solo' }],
+      chords: [{ chord: 'E5', start: 0, end: 1 }, { chord: 'F#m7', start: 1.25, end: 3 }, { chord: 'N.C.', start: 3, end: 4 }, { chord: 'Aadd9', start: 4, end: 8 }],
+      parts: [
+        { part: 'guitar', name: 'Guitar', notes, tab: frets, tuning: std, staff: true, showTab: true, words },
+        { part: 'drums', name: 'Drums', staff: true, notes: [{ piece: 'kick', start: 0, q0: 0, q1: 1 }, { piece: 'hihat', start: 0, q0: 0, q1: 1 }, { piece: 'snare', start: 0.5, q0: 4, q1: 5 }] },
+        { part: 'piano', name: 'Piano', staff: true, notes: quantize([N(72, 1, 2), N(41, 1, 2)], grid, false) },
+      ],
+    }));
+    const line = (list) => list.map((n) => `${n.q} ${n.midi}`).sort();
+    const want = notes.map((n) => `${n.q0} ${n.midi}`).sort();
+    same(line(guitar.notes.filter((n) => n.staff === 1)), want);
+    same(line(guitar.notes.filter((n) => n.staff === 2)), want);
+    for (const n of guitar.notes.filter((x) => x.staff === 2)) same(std.open[n.string - 1] + n.fret, n.midi);
+    same(guitar.notes.find((n) => n.midi === 64).end, 29);
+    same([drums.harmony, piano.harmony], [[], []]);
+    same(guitar.harmony, [[0, 'E5'], [10, 'F#m7'], [32, 'Aadd9']]);
+    same(guitar.lyrics, [[0, 'R&B'], [9, '<go>']]);
+    same(line(drums.notes), ['0 hihat', '0 kick', '4 snare']);
+    same(piano.notes.map((n) => [n.midi, n.staff]), [[72, 1], [41, 2]]);
+    same([guitar.bars, drums.bars, piano.bars], [5, 5, 5]);
+  },
   'a split note is shown as one and edited as one'() {
     const raw = [N(50, 1, 1.2), N(50, 1.22, 1.4), N(55, 3, 3.4)];
     const shown = mergeRepeats(raw, 0.5);
@@ -99,6 +167,28 @@ const tests = {
     same([h.redo().after === c, h.undone.length], [true, 1]);
     h.add({ part: 'bass', before: c, after: d });
     same(h.redo(), undefined);
+  },
+  'drum hits are moved, added and deleted'() {
+    const drums = { kick: [1, 2], snare: [1.5] };
+    same(putHit(drums, { piece: 'kick', start: 2 }, { piece: 'snare', start: 1.2 }), { drums: { kick: [1], snare: [1.2, 1.5] }, key: 'snare 1.2' });
+    same(putHit(drums, null, { piece: 'toms', start: 3 }).drums.toms, [3]);
+    same(putHit(drums, null, { piece: 'kick', start: 1.01 }), { drums, key: 'kick 1' }); // there is one already
+    same(putHit(drums, { piece: 'kick', start: 1 }, null).drums.kick, [2]);
+    same(drums, { kick: [1, 2], snare: [1.5] });
+  },
+  'a drum hit under the mouse is found where it is drawn'() {
+    const hits = [{ piece: 'hihat', start: 1 }, { piece: 'kick', start: 1 }, { piece: 'kick', start: 1.1 }];
+    const scene = { mode: 'grid', hits, phrases: [] }, v = layout({ clientWidth: 1000, clientHeight: 400 }, scene, 1, 6);
+    hits.forEach((n) => same(noteAt(v, scene, v.x(n.start) + 3, v.y(n.piece === 'kick' ? 3 : 0)).note === n, true));
+    same([noteAt(v, scene, v.x(1), v.y(1)), noteAt(v, scene, v.x(1), 10)], [null, null]);
+    for (let i = 0; i < 4; i++) same(v.rowAt(v.y(i)), i);
+  },
+  'a transposed song comes back exactly'() {
+    const song = { key: 'F# minor', bpm: 90, notes: { bass: [N(30, 1, 2, { edited: true, string: 3 })] }, drums: { kick: [1] }, chords: [{ chord: 'A#m7', start: 0, end: 1 }, { chord: 'N.C.', start: 1, end: 2 }] };
+    const up = transposeSong(song, 3);
+    same([up.key, up.notes.bass[0].midi, up.chords.map((c) => c.chord), up.drums], ['A minor', 33, ['C#m7', 'N.C.'], { kick: [1] }]);
+    same(transposeSong(up, -3), song);
+    same([transposeSong(song, -7).key, new Key(transposeSong(song, 2).key).name], ['B minor', 'G♯ minor']);
   },
   'chords stay in one unbroken line when edited'() {
     const c = (chord, start, end) => ({ chord, start, end });

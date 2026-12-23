@@ -8,7 +8,7 @@ const isBlack = (m) => [1, 3, 6, 8, 10].includes(m % 12);
 
 /**
  * Where everything sits on the canvas: x() and y() for drawing, timeAt() and rowAt() to read a position back.
- * A row is a string (0 on top) in TAB and a MIDI pitch in the piano roll.
+ * A row is a string (0 on top) in TAB, a MIDI pitch in the piano roll and an index into DRUMS among the drum hits.
  */
 export function layout(canvas, scene, t, seconds) {
   const W = canvas.clientWidth, H = canvas.clientHeight;
@@ -24,11 +24,24 @@ export function layout(canvas, scene, t, seconds) {
     const [lo, hi] = scene.range, rh = (bottom - top) / (hi - lo + 1);
     Object.assign(v, { rh, y: (m) => bottom - (m - lo + 1) * rh, rowAt: (y) => Math.max(lo, Math.min(hi, lo + Math.floor((bottom - y) / rh))) });
   }
+  else if (scene.mode === 'grid') {
+    const rh = (bottom - top) / DRUMS.length;
+    Object.assign(v, { rh, y: (i) => top + (i + 0.5) * rh, rowAt: (y) => Math.max(0, Math.min(DRUMS.length - 1, Math.floor((y - top) / rh))) });
+  }
   return v;
 }
 
 /** The TAB or piano-roll note under a point: { note, end }, where `end` means its right edge. */
 export function noteAt(v, scene, x, y) {
+  if (scene.mode === 'grid') {
+    let best = null;
+    if (y < v.top || y > v.bottom) return null;
+    for (const note of scene.hits) {
+      const far = Math.abs(x - v.x(note.start) - 3);
+      if (far < 9 && note.piece === DRUMS[v.rowAt(y)] && !(best?.far <= far)) best = { note, far, end: false };
+    }
+    return best;
+  }
   const tab = scene.mode === 'tab', reach = tab ? 13 : 3;
   let best = null;
   for (const note of tab ? scene.tab : scene.notes) {
@@ -43,7 +56,7 @@ export function noteAt(v, scene, x, y) {
 }
 
 /**
- * scene: { mode, part, notes, tab, tuning, drums, chords, phrases, grid, key, labels, drumNames, range,
+ * scene: { mode, part, notes, tab, tuning, drums, hits, chords, phrases, grid, key, labels, drumNames, range,
  *          picked: the selected note, ghost: what it looks like while being dragged }
  * theme: { paper, ink, soft, line, faint, needle, stem, stems }
  */
@@ -324,8 +337,7 @@ function drumHead(ctx, piece, x, y, r) {
 }
 
 function drawDrumGrid(v) {
-  const { ctx, left, top, bottom, theme, scene: { drums, drumNames } } = v;
-  const h = (bottom - top) / DRUMS.length;
+  const { ctx, left, top, bottom, rh: h, theme, scene: { drumNames, picked, ghost } } = v;
   DRUMS.forEach((piece, i) => {
     if (i % 2 === 0) { ctx.fillStyle = theme.faint; ctx.fillRect(left, top + i * h, v.W, h); }
     v.font(15); ctx.fillStyle = theme.ink; ctx.textAlign = 'left';
@@ -334,14 +346,16 @@ function drawDrumGrid(v) {
   scrolling(v, () => {
     barLines(v, top, bottom);
     DRUMS.forEach((piece, i) => {
-      const y = top + (i + 0.5) * h, bar = Math.min(h * 0.62, 44);
-      for (const time of drums[piece]) {
-        if (time < v.t0 - 0.2 || time > v.t1) continue;
+      const y = v.y(i), bar = Math.min(h * 0.62, 44);
+      for (const hit of v.editable(v.scene.hits)) {
+        if (hit.piece !== piece) continue;
+        const time = hit.start, chosen = picked && hit === (ghost || picked);
         const now = v.t >= time && v.t - time < HIT, past = time < v.t - HIT;
-        ctx.globalAlpha = past ? 0.35 : 1; ctx.fillStyle = theme.stem;
+        ctx.globalAlpha = past && !chosen ? 0.35 : 1; ctx.fillStyle = theme.stem;
         const w = now ? 13 : 8, hh = now ? bar + 8 : bar;
         ctx.beginPath(); ctx.roundRect(v.x(time) - 1, y - hh / 2, w, hh, 3); ctx.fill();
         ctx.globalAlpha = 1;
+        if (chosen) { ctx.strokeStyle = theme.ink; ctx.lineWidth = 2.5; ctx.stroke(); }
       }
     });
   });

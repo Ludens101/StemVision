@@ -291,11 +291,8 @@ DRUM_MIDI = {"kick": (36, 0.08, 110), "snare": (38, 0.08, 105), "toms": (45, 0.1
 MIDI_PPQ = 480
 
 
-def _midi_time_map(data: Dict, per_bar: int, downbeat: Optional[float]) -> Tuple[List[float], List[int], int]:
-    """
-    Pins song time to MIDI ticks, one point per beat, so bars in the file are bars of the song while
-    every note still sounds at its real time. Returns (times, ticks, beats in the bar before `downbeat`).
-    """
+def full_beats(data: Dict) -> List[float]:
+    """The song's beats, continued at the same pace to its very start and a little past its end."""
     bpm = data.get("bpm") or 0
     step = 60.0 / (bpm if bpm > 40 else 120.0)
     end = float(data.get("duration") or 0) + 2 * step
@@ -309,6 +306,16 @@ def _midi_time_map(data: Dict, per_bar: int, downbeat: Optional[float]) -> Tuple
         beats.insert(0, beats[0] - head)
     while beats[-1] < end:
         beats.append(beats[-1] + tail)
+    return beats
+
+
+def _midi_time_map(data: Dict, per_bar: int, downbeat: Optional[float]) -> Tuple[List[float], List[int], int]:
+    """
+    Pins song time to MIDI ticks, one point per beat, so bars in the file are bars of the song while
+    every note still sounds at its real time. Returns (times, ticks, beats in the bar before `downbeat`).
+    """
+    beats = full_beats(data)
+    head = float(np.median(np.diff(beats[:9])))
 
     # First bar line at or after the start of the song
     one = int(np.argmin(np.abs(np.array(beats) - downbeat))) if downbeat is not None else 0
@@ -330,7 +337,13 @@ def _midi_key(name: str) -> Optional[str]:
     return {"A#": "Bb"}.get(m[1], m[1]) + "m"
 
 
-def build_midi(data: Dict, stem: str, per_bar: int = 4, downbeat: Optional[float] = None):
+def transposed_key(name: str, semitones: int) -> str:
+    """'F# minor' two semitones up -> 'G# minor'"""
+    root, _, mode = name.partition(" ")
+    return f"{NOTE_NAMES[(NOTE_NAMES.index(root) + semitones) % 12]} {mode}" if root in NOTE_NAMES else name
+
+
+def build_midi(data: Dict, stem: str, per_bar: int = 4, downbeat: Optional[float] = None, transpose: int = 0):
     """One part of an analysis as a MIDI file with the song's own tempo, bars and key."""
     import mido
 
@@ -341,7 +354,7 @@ def build_midi(data: Dict, stem: str, per_bar: int = 4, downbeat: Optional[float
     meta = [(0, 0, mido.MetaMessage("time_signature", numerator=pickup or per_bar, denominator=4))]
     if pickup and pickup != per_bar:
         meta.append((ticks[1], 0, mido.MetaMessage("time_signature", numerator=per_bar, denominator=4)))
-    key = _midi_key(data.get("key", ""))
+    key = _midi_key(transposed_key(data.get("key", ""), transpose))
     if key:
         meta.append((0, 1, mido.MetaMessage("key_signature", key=key)))
     last = None
@@ -367,7 +380,7 @@ def build_midi(data: Dict, stem: str, per_bar: int = 4, downbeat: Optional[float
     for n in sorted(notes, key=lambda x: x["start"]):
         start = max(0.0, float(n["start"]))
         t0, t1 = (int(round(float(x))) for x in np.interp([start, max(start + 0.04, float(n["end"]))], times, ticks))
-        pitch = max(0, min(127, int(n["midi"])))
+        pitch = max(0, min(127, int(n["midi"]) + (0 if stem == "drums" else transpose)))
         before = sounding.get(pitch)
         if before and before[0] == t0:
             before[1] = max(before[1], t1)

@@ -61,36 +61,37 @@
             <label class="inline"><span data-t="position"></span><select id="positionSel"></select></label>
           </div>
           <button class="link" id="updateBtn" data-t="outdated"></button>
-          <span class="spacer"></span>
-          <button class="btn" id="editNotesBtn" data-t="editNotes"></button>
-          <button class="btn" id="editLyricsBtn" data-t="editLyrics"></button>
-          <button class="btn" id="printBtn" data-t="print"></button>
-          <details class="menu" id="exportMenu">
-            <summary class="btn" data-t="export"></summary>
-            <div class="menu-panel right" id="exports"></div>
-          </details>
-          <details class="menu" id="viewMenu">
-            <summary class="btn" data-t="view"></summary>
-            <div class="menu-panel right">
-              <label class="field" data-for="live"><span><span data-t="zoom"></span> <output id="zoomOut"></output></span><input type="range" id="zoom" min="2" max="16" step="0.5" /></label>
-              <label class="field" data-for="score"><span data-t="perLine"></span><select id="perLine"></select></label>
-              <div class="field" data-for="score fretted"><span data-t="scoreShows"></span>
-                <div class="seg" id="scoreKind"><button data-v="both" data-t="staffAndTab"></button><button data-v="staff" data-t="staff"></button><button data-v="tab" data-t="tab"></button></div>
+          <div class="actions">
+            <button class="btn" id="editNotesBtn" data-t="editNotes"></button>
+            <button class="btn" id="editLyricsBtn" data-t="editLyrics"></button>
+            <button class="btn" id="printBtn" data-t="print"></button>
+            <details class="menu" id="exportMenu">
+              <summary class="btn" data-t="export"></summary>
+              <div class="menu-panel right" id="exports"></div>
+            </details>
+            <details class="menu" id="viewMenu">
+              <summary class="btn" data-t="view"></summary>
+              <div class="menu-panel right">
+                <label class="field" data-for="live"><span><span data-t="zoom"></span> <output id="zoomOut"></output></span><input type="range" id="zoom" min="2" max="16" step="0.5" /></label>
+                <label class="field" data-for="score"><span data-t="perLine"></span><select id="perLine"></select></label>
+                <div class="field" data-for="score fretted"><span data-t="scoreShows"></span>
+                  <div class="seg" id="scoreKind"><button data-v="both" data-t="staffAndTab"></button><button data-v="staff" data-t="staff"></button><button data-v="tab" data-t="tab"></button></div>
+                </div>
+                <label class="check"><input type="checkbox" id="labels" /><span data-t="noteNames"></span></label>
+                <label class="check"><input type="checkbox" id="merge" /><span data-t="mergeRepeats"></span></label>
+                <label class="check" data-for="live fretted"><input type="checkbox" id="snap" /><span data-t="snap"></span></label>
+                <label class="check"><input type="checkbox" id="dark" /><span data-t="darkPaper"></span></label>
+                <hr />
+                <div class="field"><span data-t="beatsPerBar"></span><div class="seg" id="perBar"></div></div>
+                <div class="field"><span data-t="moveBars"></span>
+                  <div class="row"><button class="btn" id="barLeft" data-t="beatEarlier"></button><button class="btn" id="barRight" data-t="beatLater"></button></div>
+                </div>
+                <hr />
+                <button class="btn" id="againBtn" data-t="again"></button>
+                <p class="hint" data-t="againHint"></p>
               </div>
-              <label class="check"><input type="checkbox" id="labels" /><span data-t="noteNames"></span></label>
-              <label class="check"><input type="checkbox" id="merge" /><span data-t="mergeRepeats"></span></label>
-              <label class="check" data-for="live fretted"><input type="checkbox" id="snap" /><span data-t="snap"></span></label>
-              <label class="check"><input type="checkbox" id="dark" /><span data-t="darkPaper"></span></label>
-              <hr />
-              <div class="field"><span data-t="beatsPerBar"></span><div class="seg" id="perBar"></div></div>
-              <div class="field"><span data-t="moveBars"></span>
-                <div class="row"><button class="btn" id="barLeft" data-t="beatEarlier"></button><button class="btn" id="barRight" data-t="beatLater"></button></div>
-              </div>
-              <hr />
-              <button class="btn" id="againBtn" data-t="again"></button>
-              <p class="hint" data-t="againHint"></p>
-            </div>
-          </details>
+            </details>
+          </div>
         </div>
         <div class="tools editbar" id="editBar" role="group" data-t-label="editNotes" hidden>
           <span id="editWhat" role="status"></span>
@@ -98,7 +99,7 @@
             <span class="inline"><span id="pitchCap"></span><span class="seg"><button id="pitchDown" data-t-label="eLower">−</button><button id="pitchUp" data-t-label="eHigher">+</button></span></span>
             <span class="inline" id="stringTools"><span data-t="c_string"></span><span class="seg"><button id="stringUp" data-t-label="eStringUp">↑</button><button id="stringDown" data-t-label="eStringDown">↓</button></span></span>
             <span class="inline"><span data-t="c_time"></span><span class="seg"><button id="noteEarlier" data-t-label="eEarlier">←</button><button id="noteLater" data-t-label="eLater">→</button></span></span>
-            <span class="inline"><span data-t="c_length"></span><span class="seg"><button id="noteShorter" data-t-label="eShorter">−</button><button id="noteLonger" data-t-label="eLonger">+</button></span></span>
+            <span class="inline" id="lengthTools"><span data-t="c_length"></span><span class="seg"><button id="noteShorter" data-t-label="eShorter">−</button><button id="noteLonger" data-t-label="eLonger">+</button></span></span>
             <button class="btn" id="noteDelete" data-t="eDelete"></button>
           </div>
           <span class="spacer"></span>
@@ -145,6 +146,9 @@
       <div class="group end">
         <div class="knob"><span class="cap" id="speedCap"></span>
           <div class="seg"><button id="slower" data-t-label="slower">−</button><button id="speed" data-t-label="speedReset">100%</button><button id="faster" data-t-label="faster">+</button><button id="trainer" data-t="trainer"></button></div>
+        </div>
+        <div class="knob"><span class="cap" data-t="transpose"></span>
+          <div class="seg"><button id="keyDown" data-t-label="keyDown">−</button><button id="keyNow" data-t-label="keyReset">0</button><button id="keyUp" data-t-label="keyUp">+</button></div>
         </div>
         <div class="knob"><span class="cap" id="loopCap"></span>
           <div class="seg"><button id="loopA" data-t-label="loopStart">A</button><button id="loopB" data-t-label="loopEnd">B</button><button id="loopOn" data-t="loop"></button><button id="loopClear" data-t-label="loopClear">×</button></div>
@@ -232,6 +236,22 @@
         <label class="field"><span data-t="trEvery"></span><select id="trEvery"></select></label>
       </div>
       <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="trStart"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="backingDlg">
+    <form method="dialog" id="backingForm">
+      <div class="dlg-head"><h2 data-t="backing"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <fieldset><legend data-t="backingParts"></legend><div class="checks" id="backingParts"></div></fieldset>
+      <p class="hint" data-t="backingHint"></p>
+      <div class="two">
+        <label class="field"><span data-t="speed"></span><select id="backingSpeed"></select></label>
+        <label class="field"><span data-t="backingRange"></span><select id="backingRange"></select></label>
+        <label class="field"><span data-t="metronome"></span><select id="backingClicks"><option value="none" data-t="bkNone"></option><option value="count" data-t="bkCount"></option><option value="all" data-t="bkAll"></option></select></label>
+        <label class="field"><span data-t="backingFormat"></span><select id="backingFormat"><option value="mp3" data-t="bkMp3"></option><option value="wav" data-t="bkWav"></option></select></label>
+      </div>
+      <p class="error" id="backingError" role="alert"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" id="backingGo"></button></div>
     </form>
   </dialog>
 

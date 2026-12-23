@@ -68,6 +68,17 @@ export function stretchNote(note, grid, steps, duration) {
   return { ...note, end: Math.min(duration, grid.timeAt(q / 4)) };
 }
 
+export const hitKey = (piece, time) => `${piece} ${time}`;
+/** Replaces the drum hit `from` by `to`, each { piece, start } or null. Returns { drums, key } with the key of the new hit. */
+export function putHit(drums, from, to) {
+  const out = { ...drums };
+  if (from) out[from.piece] = out[from.piece].filter((t) => t !== from.start);
+  if (!to) return { drums: out, key: null };
+  const start = round(Math.max(0, to.start)), there = (out[to.piece] || []).find((t) => Math.abs(t - start) < 0.02);
+  if (there == null) out[to.piece] = [...(out[to.piece] || []), start].sort((a, b) => a - b);
+  return { drums: out, key: hitKey(to.piece, there ?? start) };
+}
+
 /** Writes one chord over whatever is there from `start` to `end`. Equal neighbours become one. */
 export function putChord(chords, start, end, chord) {
   const out = [];

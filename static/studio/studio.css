@@ -117,10 +117,11 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .parts:not(.dark) button[aria-selected="true"] { background: #e3e8e9; }
 .paper { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--page); color: var(--ink); }
 .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 14px; background: var(--tool); flex: none; }
-.tools > .btn, .tools > .menu > .btn, .tools > .seg button {
+.actions { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-left: auto; } /* stays right when the toolbar wraps, or the menus would open off the screen */
+.actions > .btn, .actions > .menu > .btn, .tools > .seg button {
   background: var(--page); color: var(--ink); border-color: var(--line);
 }
-.tools > .btn:hover, .tools > .menu > .btn:hover, .tools > .seg button:hover { background: var(--faint); }
+.actions > .btn:hover, .actions > .menu > .btn:hover, .tools > .seg button:hover { background: var(--faint); }
 .tools > .seg button[aria-pressed="true"] { background: var(--ink); color: var(--page); border-color: var(--ink); }
 .editbar { border-top: 1px solid var(--line); }
 .editbar .btn, .editbar .seg button { background: var(--page); border-color: var(--line); color: var(--ink); }
@@ -211,6 +212,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 #sections button { position: absolute; top: 2px; bottom: 2px; padding: 0 6px; border: 0; border-left: 2px solid var(--dim); border-radius: 0 3px 3px 0; background: var(--panel); color: var(--text); font: 12px/1 var(--face); text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #sections button:hover { background: #60717d; }
 #sections button.now { background: var(--panel-hi); border-left-color: var(--lamp); color: var(--lamp); }
+
+.checks { display: flex; flex-wrap: wrap; gap: 4px 20px; }
 #sectionRows { display: grid; gap: 8px; }
 .section-row { display: grid; grid-template-columns: auto 76px minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 #ruler { cursor: col-resize; overflow: hidden; touch-action: none; }
@@ -240,6 +243,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .knob { display: grid; gap: 4px; }
 .knob .cap { font: 12px/1 var(--face); color: var(--dim); white-space: nowrap; }
 .knob .seg button { min-height: 28px; padding: 0 10px; }
+#keyNow { min-width: 40px; font-variant-numeric: tabular-nums; }
 #speed { min-width: 58px; font-variant-numeric: tabular-nums; }
 #volume { width: 104px; height: 28px; }
 
@@ -295,6 +299,7 @@ legend { padding: 0 0 4px; font-size: 13px; }
   .page { min-height: 46vh; }
   .page.scrolls { max-height: 62vh; }
   .tools .spacer { display: none; }
+  .actions { margin-left: 0; }
   #modes { max-width: 100%; overflow-x: auto; }
   #viewMenu .menu-panel, #exportMenu .menu-panel { position: fixed; left: 14px; right: 14px; top: auto; bottom: 14px; width: auto; max-width: none; z-index: 60; }
   .mixer { max-height: none; }

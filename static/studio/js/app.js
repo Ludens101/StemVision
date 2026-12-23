@@ -1,9 +1,10 @@
 /* StemVision studio: wires the page, the audio engine and the notation together. */
-import { History, holdPlaces, joined, moveChord, moveTo, putChord, putNote, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
+import { History, hitKey, holdPlaces, joined, moveChord, moveTo, putChord, putHit, putNote, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
 import { Engine } from './engine.js';
 import { lang, setLang, songLanguages, t, translatePage } from './i18n.js';
 import { NEEDLE, chordAt, drawLive, layout, noteAt } from './live.js';
-import { CHORDS, DRUMS, Grid, Key, MAX_FRET, PARTS, ROOTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize, splitChord } from './music.js';
+import { CHORDS, DRUMS, Grid, Key, MAX_FRET, PARTS, ROOTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize, splitChord, transposeSong } from './music.js';
+import { buildMusicXml } from './musicxml.js';
 import { buildScore } from './score.js';
 
 const $ = (id) => document.getElementById(id);
@@ -34,13 +35,14 @@ const modesOf = (part) => ({ vocals: ['lyrics', 'roll', 'staff'], drums: ['grid'
 
 const PREFS = 'stemvision_studio';
 const prefs = {
-  countIn: false, zoom: 6, labels: true, merge: true, snap: true, dark: false, perLine: 0, scoreKind: 'both', volume: 1,
+  countIn: false, zoom: 6, labels: true, merge: true, snap: true, dark: false, perLine: 0, scoreKind: 'both', volume: 1, backing: { clicks: 'count', format: 'mp3' },
   trainer: { from: 60, to: 100, step: 5, every: 1 },
   modes: {}, tuning: { guitar: 'auto', bass: 'auto' }, position: { guitar: 'auto', bass: 'auto' }, songs: {},
   ...JSON.parse(localStorage.getItem(PREFS) || '{}'),
 };
 const savePrefs = () => localStorage.setItem(PREFS, JSON.stringify(prefs));
 
+let shift = 0; // semitones that `project` and the sound are above the saved song
 let project = null, parts = [], part = 'vocals';
 let grid, key, phrases = [], cache = {}, theme = null;
 let mix = {}, loop = null, loopOn = false, lastTime = 0;
@@ -73,7 +75,9 @@ async function openProject(id) {
   await saving; // or this could load the song as it was before the latest edit
   try { next = await api(`/api/projects/${id}`); } catch (err) { toast(t('error', { msg: err.message })); return; }
   engine.pause();
-  project = next;
+  shift = prefs.songs[id]?.shift || 0;
+  project = transposeSong(next, shift);
+  engine.setPitch(shift); showShift();
   editing = false; picked = null; edits.clear();
   history.replaceState(null, '', `#${id}`);
   parts = PART_ORDER.filter((p) => project.stems.includes(p));
@@ -131,7 +135,8 @@ const quantOf = (p) => cached(`quant ${p}`, () => (p === 'drums'
 const autoTuning = (p) => cached(`auto ${p}`, () => detectTuning(p, notesOf(p)));
 const tuningOf = (p) => TUNINGS[p][TUNINGS[p][prefs.tuning[p]] ? prefs.tuning[p] : autoTuning(p)];
 const tabOf = (p) => cached(`tab ${p}`, () => fingering(quantize(notesOf(p), grid, prefs.snap), tuningOf(p), prefs.position[p]));
-const drumsOf = () => cached('drums', () => Object.fromEntries(DRUMS.map((d) => [d, project.drums?.[d] || []])));
+const hitsOf = () => cached('hits drums', () => DRUMS.flatMap((piece) => drumsOf()[piece].map((start) => ({ piece, start, end: start + 0.09, src: [hitKey(piece, start)] }))).sort((a, b) => a.start - b.start));
+const drumsOf = () => cached('all drums', () => Object.fromEntries(DRUMS.map((d) => [d, project.drums?.[d] || []])));
 /** Keys shown on the piano roll: fixed for the whole song, so the picture never jumps. */
 const rangeOf = (p) => cached(`range ${p}`, () => {
   const m = notesOf(p).map((n) => n.midi).sort((a, b) => a - b);
@@ -165,7 +170,8 @@ function showPart() {
     $('positionSel').value = prefs.position[part];
   }
   $('updateBtn').hidden = !grid.approximate && project.chord_version >= 2;
-  $('editNotesBtn').hidden = part === 'drums' || editing;
+  $('editNotesBtn').hidden = editing;
+  $('editNotesBtn').textContent = t(part === 'drums' ? 'editHits' : 'editNotes');
   $('editLyricsBtn').hidden = part !== 'vocals';
   $('printBtn').hidden = m !== 'score';
   for (const el of $('viewMenu').querySelectorAll('[data-for]')) {
@@ -192,11 +198,39 @@ function showPart() {
 }
 function selectPart(p) { if (p !== part) picked = null; part = p; showPart(); }
 
+/** Saves a file made in the browser. */
+function saveFile(blob, name) {
+  const url = URL.createObjectURL(blob);
+  h('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+/** The parts as they look in the full score, with the same choice of staff and TAB. */
+function downloadScore(list) {
+  $('exportMenu').open = false;
+  const written = list.filter((p) => quantOf(p).length).map((p) => {
+    const kind = PARTS[p].fretted ? prefs.scoreKind : 'staff';
+    return {
+      part: p, name: t(p), notes: quantOf(p), staff: kind !== 'tab', showTab: kind !== 'staff', ...(kind !== 'staff' && { tab: tabOf(p), tuning: tuningOf(p) }),
+      words: p === 'vocals' ? phrases.flatMap((x) => x.words) : null,
+    };
+  });
+  if (!written.length) { toast(t('noNotes')); return; }
+  const xml = buildMusicXml({
+    title: project.title || songName(project.filename), artist: project.artist, date: new Date().toISOString().slice(0, 10),
+    grid, key, bpm: project.bpm, chords: project.chords, sections: project.sections, parts: written,
+  });
+  saveFile(new Blob([xml], { type: 'application/vnd.recordare.musicxml+xml' }), `${nameOf(project)} - ${list.length > 1 ? t('exScore') : t(part)}.musicxml`.replace(/[<>:"/\\|?*]+/g, '_'));
+}
+
+const firstBarLine = () => grid.beats.find((b, i) => b >= 0 && i % grid.perBar === 0);
 function showExports() {
   const file = `/api/projects/${project.id}/export`, name = { part: t(part) };
   $('exports').replaceChildren(...[
+    h('button', { className: 'btn lit', onclick: openBacking }, t('backingOpen')),
     h('a', { className: 'btn', href: `${file}/wav/${part}`, download: '' }, t('exWav', name)),
-    project.midi_files?.includes(part) && h('a', { className: 'btn', href: `${file}/midi/${part}?per_bar=${grid.perBar}&downbeat=${grid.beats.find((b, i) => b >= 0 && i % grid.perBar === 0).toFixed(3)}`, download: '' }, t('exMidi', name)),
+    project.midi_files?.includes(part) && h('a', { className: 'btn', href: `${file}/midi/${part}?per_bar=${grid.perBar}&downbeat=${firstBarLine().toFixed(3)}&transpose=${shift}`, download: '' }, t('exMidi', name)),
+    quantOf(part).length && h('button', { className: 'btn', onclick: () => downloadScore([part]) }, t('exXml', name)),
+    h('button', { className: 'btn', onclick: () => downloadScore(parts) }, t('exXmlAll')),
     project.lyrics?.length && h('a', { className: 'btn', href: `${file}/lrc`, download: '' }, t('exLrc')),
   ].filter(Boolean));
 }
@@ -212,7 +246,7 @@ function liveScene() {
     mode: m, part, grid, key, labels: prefs.labels,
     notes: part === 'drums' ? [] : notesOf(part),
     tab: m === 'tab' ? tabOf(part) : null, tuning: m === 'tab' ? tuningOf(part) : null,
-    range: m === 'roll' ? rangeOf(part) : null, drums: drumsOf(),
+    range: m === 'roll' ? rangeOf(part) : null, drums: drumsOf(), hits: m === 'grid' ? hitsOf() : null,
     drumNames: Object.fromEntries(DRUMS.map((d) => [d, t(`d_${d}`)])),
     chords: project.chords || [], phrases,
   }));
@@ -251,6 +285,7 @@ function showScore() {
 }
 
 const place = (time) => { const b = Math.max(0, grid.beatAt(time) + 0.02); return `${Math.floor(b / grid.perBar) + 1}.${Math.floor(b % grid.perBar) + 1}`; };
+const placeHit = (time) => { const q = Math.max(0, Math.round(grid.beatAt(time) * 4)); return `${Math.floor(q / 4 / grid.perBar) + 1}.${(Math.floor(q / 4) % grid.perBar) + 1}${['', '¼', '½', '¾'][q % 4]}`; };
 function showList() {
   const fretted = !!PARTS[part].fretted;
   const rows = part === 'drums'
@@ -376,6 +411,23 @@ function stepBar(dir) {
   // Shortly after a bar line, "previous" means the bar before, not the same bar again
   const bar = dir > 0 ? Math.floor(beat + 0.02) + 1 : Math.ceil(beat - 0.3) - 1;
   seek(Math.max(0, grid.barTime(clamp(bar, 0, grid.bars - 1))));
+}
+/** Moves the open song to another key: sound, notes, TAB and chords. The saved song keeps its own key. */
+function setShift(semitones) {
+  if (!project || Math.abs(semitones) > 7 || semitones === shift) return;
+  project = transposeSong(project, semitones - shift);
+  shift = semitones;
+  (prefs.songs[project.id] ??= {}).shift = shift; savePrefs();
+  picked = null; edits.clear(); // the steps in there belong to the other key
+  engine.setPitch(shift); showShift();
+  const top = $('page').scrollTop;
+  refreshSong();
+  $('page').scrollTop = top;
+}
+function showShift() {
+  $('keyNow').textContent = shift > 0 ? `+${shift}` : String(shift).replace('-', '−');
+  $('keyNow').setAttribute('aria-pressed', shift !== 0);
+  $('keyDown').disabled = shift <= -7; $('keyUp').disabled = shift >= 7;
 }
 function setSpeed(v) {
   engine.setSpeed(clamp(Math.round(v * 20) / 20, 0.3, 1.5));
@@ -608,17 +660,19 @@ function followScore(now) {
 // ---------------------------------------------------------------- note editor
 
 const edits = new History();
-const canEdit = () => part !== 'drums' && ['tab', 'roll'].includes(mode());
+const canEdit = () => ['tab', 'roll', 'grid'].includes(mode());
+const inGrid = () => mode() === 'grid';
+const contentOf = (p) => (p === 'drums' ? drumsOf() : project.notes[p] || []);
 const inTab = () => mode() === 'tab';
-const shownNotes = () => (inTab() ? tabOf(part) : notesOf(part));
+const shownNotes = () => (inGrid() ? hitsOf() : inTab() ? tabOf(part) : notesOf(part));
 /** The selected note as it is on screen now. */
 const shownNote = () => (editing && picked && shownNotes().find((n) => n.src.includes(picked))) || null;
 const songBusy = () => [...jobs.values()].some((j) => j.projectId === project.id && !j.failed);
 
 function startEditing() {
-  if (!project || part === 'drums') return;
+  if (!project) return;
   if (songBusy()) { toast(t('eBusy')); return; }
-  if (!canEdit()) { prefs.modes[part] = PARTS[part].fretted ? 'tab' : 'roll'; savePrefs(); }
+  if (!canEdit()) { prefs.modes[part] = part === 'drums' ? 'grid' : PARTS[part].fretted ? 'tab' : 'roll'; savePrefs(); }
   editing = true;
   showPart();
 }
@@ -629,19 +683,22 @@ function showEditBar() {
   $('page').classList.toggle('editing', editing);
   if (!editing) return;
   const n = shownNote(), tab = inTab();
-  const facts = n && { note: key.note(n.midi), bar: place(n.start), string: tab && tuningOf(part).names[n.s], fret: n.f };
-  $('editWhat').textContent = n ? t(tab ? 'ePickedTab' : 'ePicked', facts) : t(tab ? 'eHintTab' : 'eHintRoll');
+  const facts = n && (inGrid() ? { drum: t(`d_${n.piece}`), bar: placeHit(n.start) } : { note: key.note(n.midi), bar: place(n.start), string: tab && tuningOf(part).names[n.s], fret: n.f });
+  $('editWhat').textContent = n ? t(tab ? 'ePickedTab' : inGrid() ? 'ePickedHit' : 'ePicked', facts) : t(tab ? 'eHintTab' : inGrid() ? 'eHintGrid' : 'eHintRoll');
   $('editTools').hidden = !n;
   $('stringTools').hidden = !tab;
-  $('pitchCap').textContent = t(tab ? 'c_fret' : 'ePitch');
+  $('lengthTools').hidden = inGrid();
+  $('pitchCap').textContent = t(tab ? 'c_fret' : inGrid() ? 'c_hit' : 'ePitch');
+  $('noteAdd').textContent = t(inGrid() ? 'eAddHit' : 'eAdd');
   $('noteAdd').title = t('eAddHint');
+  $('pitchDown').textContent = inGrid() ? '↓' : '−'; $('pitchUp').textContent = inGrid() ? '↑' : '+';
   $('undo').disabled = !edits.done.length; $('redo').disabled = !edits.undone.length;
   showSaveState();
 }
 
 function useNotes(p, notes, pick) {
-  if (p === 'bass') { (prefs.songs[project.id] ??= {}).phase ??= grid.phase; savePrefs(); } // bar 1 was found from the bass: keep it
-  project.notes = { ...project.notes, [p]: notes };
+  if (p === 'bass' || p === 'drums') { (prefs.songs[project.id] ??= {}).phase ??= grid.phase; savePrefs(); } // bar 1 was found from these: keep it
+  if (p === 'drums') project.drums = notes; else project.notes = { ...project.notes, [p]: notes };
   for (const name of Object.keys(cache)) if (name.split(' ')[1] === p) delete cache[name];
   picked = pick; part = p;
   saveNotes(p);
@@ -649,7 +706,7 @@ function useNotes(p, notes, pick) {
 }
 function commit(notes, pick, join) {
   if (songBusy()) { toast(t('eBusy')); return; }
-  const before = project.notes[part] || [];
+  const before = contentOf(part);
   edits.add({ part, before, after: notes, pickedBefore: picked, pickedAfter: pick }, join);
   useNotes(part, notes, pick);
 }
@@ -675,20 +732,29 @@ function changeNote(change, join) {
 }
 const held = (notes, was, note) => (inTab()
   ? holdPlaces(notes, tabOf(part), [was, note && { time: prefs.snap ? snapTime(grid, note.start) : note.start, string: note.string }].filter(Boolean)) : notes);
-const hear = (midi) => engine.pluck(midi).catch(() => {});
+const hear = (midi) => midi != null && engine.pluck(midi).catch(() => {});
 const onString = (note, s) => { const f = note.midi - tuningOf(part).open[s]; return f >= 0 && f <= MAX_FRET; };
-const movePitch = (step, join) => changeNote((o) => {
+/** The same for the selected drum hit: change({ piece, start }) returns where it goes. */
+function changeHit(change, join) {
+  const n = shownNote(), next = n && change({ piece: n.piece, start: n.start, end: n.start });
+  if (!next || (next.piece === n.piece && next.start === n.start)) return;
+  const { drums, key: at } = putHit(drumsOf(), n, next);
+  commit(drums, at, join);
+}
+const otherDrum = (piece, step) => DRUMS[DRUMS.indexOf(piece) - step]; // the list starts with the top row
+const movePitch = (step, join) => (inGrid() ? changeHit((o) => otherDrum(o.piece, step) && { ...o, piece: otherDrum(o.piece, step) }, join) : changeNote((o) => {
   const next = { ...o, midi: o.midi + step };
   return (inTab() ? onString(next, o.string) : next.midi >= 21 && next.midi <= 108) && next;
-}, join);
+}, join));
 const moveString = (step) => changeNote((o) => {
   for (let s = o.string + step; tuningOf(part).open[s] != null; s += step) if (onString(o, s)) return { ...o, string: s };
 });
-const moveNote = (step, join) => changeNote((o) => shiftNote(o, grid, step, project.duration), join);
-const sizeNote = (step, join) => changeNote((o) => stretchNote(o, grid, step, project.duration), join);
+const moveNote = (step, join) => (inGrid() ? changeHit : changeNote)((o) => shiftNote(o, grid, step, project.duration), join);
+const sizeNote = (step, join) => !inGrid() && changeNote((o) => stretchNote(o, grid, step, project.duration), join);
 function deleteNote() {
   const n = shownNote();
-  if (n) commit(held(removeNotes(project.notes[part], targetsOf(n, picked)), { time: n.start }), null);
+  if (n && inGrid()) commit(putHit(drumsOf(), n, null).drums, null);
+  else if (n) commit(held(removeNotes(project.notes[part], targetsOf(n, picked)), { time: n.start }), null);
 }
 
 let typed = null; // the fret digit typed last, in case a second one follows
@@ -700,12 +766,13 @@ function typeFret(digit) {
   typed = { note: picked, fret, changed: picked !== before, at: performance.now() };
 }
 
-/** `spot` is { midi } and in TAB also { string }. A note that is already there is selected instead. */
+/** `spot` is { midi }, in TAB also { string }, and { piece } for drums. A note that is already there is selected instead. */
 function addNote(time, spot) {
   time = clamp(prefs.snap ? snapTime(grid, time) : time, 0, project.duration - 0.05);
-  const row = (n) => (inTab() ? n.s === spot.string : n.midi === spot.midi), list = shownNotes().filter(row);
+  const row = (n) => (inGrid() ? n.piece === spot.piece : inTab() ? n.s === spot.string : n.midi === spot.midi), list = shownNotes().filter(row);
   const there = list.find((n) => Math.abs(n.start - time) < 0.04);
   if (there) { pickNote(there); return; }
+  if (inGrid()) { const { drums, key: at } = putHit(drumsOf(), null, { ...spot, start: time }); commit(drums, at); return; }
   const next = list.find((n) => n.start > time);
   const end = Math.min(grid.timeAt(grid.beatAt(time) + 0.5), next?.start ?? Infinity, project.duration);
   const { notes, note } = putNote(project.notes[part] || [], [], { ...spot, start: time, end });
@@ -718,7 +785,11 @@ function addHere() {
   engine.pause(); refreshPlay();
   // Next to notes that already sound there: the nearest free string, or the next free pitch up
   const at = prefs.snap ? snapTime(grid, time) : time, there = shownNotes().filter((n) => Math.abs(n.start - at) < 0.04);
-  if (inTab()) {
+  if (inGrid()) {
+    const from = DRUMS.indexOf(like?.piece ?? 'kick'), free = DRUMS.filter((p) => !there.some((n) => n.piece === p));
+    const piece = free.sort((a, b) => Math.abs(DRUMS.indexOf(a) - from) - Math.abs(DRUMS.indexOf(b) - from))[0];
+    if (piece) addNote(time, { piece });
+  } else if (inTab()) {
     const { open } = tuningOf(part), from = like?.s ?? 2;
     const string = open.map((_, s) => s).filter((s) => !there.some((n) => n.s === s)).sort((a, b) => Math.abs(a - from) - Math.abs(b - from))[0];
     if (string != null) addNote(time, { string, midi: open[string] + (like?.f ?? 0) });
@@ -747,7 +818,7 @@ function dragNote(e, x, y) {
   if (!hit) return false;
   engine.pause(); refreshPlay(); seek(at);
   pickNote(hit.note);
-  const n = hit.note, old = joined(targetsOf(n, picked)), row0 = v.rowAt(y), tab = inTab();
+  const n = hit.note, old = inGrid() ? { piece: n.piece, start: n.start, end: n.start } : joined(targetsOf(n, picked)), row0 = v.rowAt(y), tab = inTab();
   let next = null;
   const snap = (time) => (prefs.snap ? snapTime(grid, time) : time);
   cv.onpointermove = (ev) => {
@@ -758,17 +829,18 @@ function dragNote(e, x, y) {
     else {
       if (Math.abs(dx) > 5) Object.assign(next, moveTo(next, snap(old.start + dx / v.px), project.duration));
       const rows = Math.abs(dy) > Math.min(5, v.rh / 2) ? v.rowAt(ev.offsetY) - row0 : 0;
-      if (!tab) next.midi = clamp(old.midi + rows, ...rangeOf(part));
+      if (inGrid()) next.piece = DRUMS[clamp(row0 + rows, 0, DRUMS.length - 1)];
+      else if (!tab) next.midi = clamp(old.midi + rows, ...rangeOf(part));
       else if (tuningOf(part).open[n.s + rows] != null && onString(old, n.s + rows)) next.string = n.s + rows; // same pitch, other string
     }
-    ghost = { ...next, s: next.string, f: tab && next.midi - tuningOf(part).open[next.string] };
+    ghost = inGrid() ? { ...next, end: next.start + 0.09 } : { ...next, s: next.string, f: tab && next.midi - tuningOf(part).open[next.string] };
     if (tab && prefs.snap) { ghost.start = snapTime(grid, next.start); ghost.end = Math.max(ghost.start + 0.05, snapTime(grid, next.end)); }
     invalidate();
   };
   cv.onpointerup = cv.onpointercancel = (ev) => {
     cv.onpointermove = cv.onpointerup = cv.onpointercancel = null;
     ghost = null;
-    if (next && ev.type === 'pointerup') changeNote(() => next);
+    if (next && ev.type === 'pointerup') (inGrid() ? changeHit : changeNote)(() => next);
     invalidate();
   };
   return true;
@@ -782,6 +854,7 @@ function clickEmpty(x, y) {
   if (!twice) { pickNote(null); return; }
   const scene = liveScene(), v = layout($('live'), scene, engine.time(), prefs.zoom), time = v.timeAt(x), row = v.rowAt(y);
   if (x < v.left) return;
+  if (inGrid()) { if (y >= v.top && y <= v.bottom) addNote(time, { piece: DRUMS[row] }); return; }
   if (!inTab()) { addNote(prefs.snap ? grid.timeAt(Math.floor(grid.beatAt(time) * 4) / 4) : time, { midi: row }); return; }
   addNote(time, { string: row, midi: tuningOf(part).open[row] + (nearest(tabOf(part).filter((n) => n.s === row), time)?.f ?? 0) });
 }
@@ -895,8 +968,9 @@ function openChord(time) {
 // Every change is saved right away, one request at a time. Only the newest version of a part is sent.
 const unsaved = new Map(); // "song/part" -> notes, or "song/chords" -> chords
 let saving = null, saveError = '';
-function saveNotes(p) { unsaved.set(`${project.id}/${p}`, project.notes[p]); sendNotes(); }
-function saveChords() { unsaved.set(`${project.id}/chords`, project.chords); sendNotes(); }
+// Songs are saved in their own key
+function saveNotes(p) { unsaved.set(`${project.id}/${p}`, p === 'drums' ? project.drums : transposeSong({ notes: { [p]: project.notes[p] } }, -shift).notes[p]); sendNotes(); }
+function saveChords() { unsaved.set(`${project.id}/chords`, transposeSong({ chords: project.chords }, -shift).chords); sendNotes(); }
 function sendNotes() {
   if (!unsaved.size) return;
   if (saveError) $('toast').replaceChildren(); // the message about it
@@ -908,7 +982,7 @@ async function sendAll() {
   try {
     while (unsaved.size) {
       const [name, notes] = unsaved.entries().next().value, [id, p] = name.split('/');
-      const [path, body] = p === 'chords' ? [p, { chords: notes }] : [`notes/${p}`, { notes }];
+      const [path, body] = p === 'chords' || p === 'drums' ? [p, { [p]: notes }] : [`notes/${p}`, { notes }];
       const answer = await api(`/api/projects/${id}/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (unsaved.get(name) === notes) unsaved.delete(name);
       if (project?.id === id) { Object.assign(project, answer); showExports(); }
@@ -925,6 +999,50 @@ function showSaveState() {
   $('editState').disabled = !saveError;
 }
 addEventListener('beforeunload', (e) => { if (unsaved.size) e.preventDefault(); });
+
+// ---------------------------------------------------------------- backing track
+
+let backing = null; // stops the file being created when the window is closed
+function openBacking() {
+  $('exportMenu').open = false;
+  $('backingParts').replaceChildren(...parts.map((p) => h('label', { className: 'check' }, h('input', { type: 'checkbox', value: p, checked: p !== part }), t(p))));
+  const speeds = [...new Set([50, 60, 70, 75, 80, 85, 90, 95, 100, 105, 110, 120, Math.round(engine.speed * 100)])].sort((a, b) => a - b);
+  $('backingSpeed').replaceChildren(...speeds.map((n) => h('option', { value: n }, `${n}%`)));
+  $('backingSpeed').value = Math.round(engine.speed * 100);
+  $('backingRange').replaceChildren(h('option', { value: 'all' }, t('backingAll')), ...(loop ? [h('option', { value: 'loop' }, $('loopCap').textContent)] : []));
+  $('backingRange').value = loopOn ? 'loop' : 'all';
+  $('backingClicks').value = prefs.backing.clicks; $('backingFormat').value = prefs.backing.format;
+  $('backingError').textContent = '';
+  backingBusy(false);
+  $('backingDlg').showModal();
+}
+function backingBusy(busy) { $('backingGo').disabled = busy; $('backingGo').textContent = t(busy ? 'backingBusy' : 'backingGo'); }
+$('backingDlg').onclose = () => backing?.abort();
+$('backingForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const chosen = [...$('backingParts').querySelectorAll('input:checked')].map((x) => x.value);
+  if (!chosen.length) { $('backingError').textContent = t('backingNoParts'); return; }
+  prefs.backing = { clicks: $('backingClicks').value, format: $('backingFormat').value };
+  savePrefs();
+  const order = {
+    ...prefs.backing, transpose: shift, gains: Object.fromEntries(chosen.map((p) => [p, mix[p].volume])), speed: $('backingSpeed').value / 100,
+    per_bar: grid.perBar, downbeat: firstBarLine(), ...($('backingRange').value === 'loop' && loop ? { start: loop.a, end: loop.b } : {}),
+  };
+  const { signal } = (backing = new AbortController());
+  $('backingError').textContent = '';
+  backingBusy(true);
+  try {
+    const res = await fetch(`/api/projects/${project.id}/export/backing`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(order), signal });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+    const name = /filename\*=utf-8''([^;]+)/i.exec(res.headers.get('content-disposition'))?.[1], plain = /filename="([^"]+)"/.exec(res.headers.get('content-disposition'))?.[1];
+    saveFile(await res.blob(), name ? decodeURIComponent(name) : plain || `track.${order.format}`);
+    $('backingDlg').close();
+    toast(t('backingDone'));
+  } catch (err) {
+    if (err.name !== 'AbortError') $('backingError').textContent = err instanceof TypeError ? t('offline') : t('error', { msg: err.message });
+  }
+  backingBusy(false);
+};
 
 // ---------------------------------------------------------------- library
 
@@ -1152,7 +1270,7 @@ async function updated(id, name) {
       if (project?.id !== id) return;
       // A bar line moved by hand counted the old beats
       if (String(next.beats) !== String(project.beats) && prefs.songs[id]) { delete prefs.songs[id].phase; savePrefs(); }
-      project = next;
+      project = transposeSong(next, shift);
       picked = null; edits.clear();
       refreshSong();
     } catch (err) { toast(t('error', { msg: err.message })); return; }
@@ -1193,6 +1311,9 @@ $('nextBar').onclick = () => stepBar(1);
 $('slower').onclick = () => setSpeed(engine.speed - 0.05);
 $('faster').onclick = () => setSpeed(engine.speed + 0.05);
 $('speed').onclick = () => setSpeed(1);
+$('keyDown').onclick = () => setShift(shift - 1);
+$('keyUp').onclick = () => setShift(shift + 1);
+$('keyNow').onclick = () => setShift(0);
 $('trainer').onclick = toggleTrainer;
 $('sectionAdd').onclick = () => openSections(true);
 $('sectionEdit').onclick = () => openSections(false);

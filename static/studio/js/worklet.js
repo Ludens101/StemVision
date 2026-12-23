@@ -3,6 +3,7 @@
  *
  * Slowing down keeps the original pitch (WSOLA): short grains are read at normal speed while the read
  * position moves at `speed`. Each new grain is nudged to where it lines up best with the previous one.
+ * Transposing reads the grains faster or slower than normal; drums always keep their own pitch.
  * Drums use short grains so hits stay single; everything else uses long ones so bass notes stay clean.
  */
 const DECIMATE = 4;
@@ -10,6 +11,7 @@ const DECIMATE = 4;
 class Group {
   constructor(hop, overlap, search) {
     Object.assign(this, { hop, overlap, search, start: 0, prev: -hop, n: 0, stems: [] });
+    this.ratio = this.prevRatio = this.nextRatio = 1; // reading speed of this grain, the one before and the ones to come
     this.fade = Float32Array.from({ length: overlap }, (_, i) => 0.5 - 0.5 * Math.cos((Math.PI * (i + 0.5)) / overlap));
     this.ref = new Float32Array(overlap / DECIMATE);
     this.area = new Float32Array((2 * search + overlap) / DECIMATE);
@@ -31,7 +33,7 @@ class Group {
 
   bestOffset(target) {
     const { ref, area } = this;
-    this.sample(ref, this.start + this.hop);
+    this.sample(ref, Math.round(this.start + this.hop * this.ratio));
     this.sample(area, target - this.search);
     const n = ref.length;
     let energy = 1;
@@ -48,9 +50,11 @@ class Group {
   }
 
   nextGrain(pos, speed) {
-    const target = Math.round(pos);
-    const start = speed === 1 ? target : target + this.bestOffset(target);
-    this.prev = this.start;
+    const plain = speed === 1 && this.ratio === 1 && this.nextRatio === 1;
+    // A grain is not read at the speed of the song. Centered on its moment, it runs equally late and early.
+    const target = Math.round(plain ? pos : pos - (this.nextRatio - speed) * (this.hop + this.overlap) / 2);
+    const start = plain ? target : target + this.bestOffset(target);
+    this.prev = this.start; this.prevRatio = this.ratio; this.ratio = this.nextRatio;
     this.start = start;
     this.n = 0;
   }
@@ -58,16 +62,25 @@ class Group {
   /** Begin at `pos` out of silence. */
   place(pos) {
     this.start = Math.round(pos);
-    this.prev = this.start - this.hop; // the opening crossfade blends the spot with itself
+    this.ratio = this.prevRatio = this.nextRatio;
+    this.prev = this.start - this.hop * this.ratio; // the opening crossfade blends the spot with itself
     this.n = 0;
   }
 
   /** Move elsewhere, crossfading out of whatever is sounding now. */
   jump(pos) {
-    this.prev = this.start + this.n - this.hop;
-    this.start = Math.round(pos);
+    this.prev = this.start + (this.n - this.hop) * this.ratio; this.prevRatio = this.ratio;
+    this.start = Math.round(pos); this.ratio = this.nextRatio;
     this.n = 0;
   }
+}
+
+/** One channel of interleaved audio at a point between samples (cubic). */
+function between(d, at, channel) {
+  const i = Math.floor(at), f = at - i, p = i * 2 + channel;
+  if (i < 1 || p + 4 >= d.length) return 0;
+  const a = d[p - 2], b = d[p], c = d[p + 2], e = d[p + 4];
+  return b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - e + f * (3 * (b - c) + e - a)));
 }
 
 class StemPlayer extends AudioWorkletProcessor {
@@ -97,6 +110,7 @@ class StemPlayer extends AudioWorkletProcessor {
   play({ count }) { this.playing = true; this.count = null; if (count) this.startCount(this.pos, count); }
   pause() { this.playing = false; this.count = null; }
   rate({ value }) { this.speed = value; }
+  pitch({ ratio }) { this.melodic.nextRatio = ratio; }
   region({ value }) { this.loop = value; }
   click({ on }) { this.clickOn = on; }
   grid({ beats }) { this.beats = beats; this.findBeat(); }
@@ -150,14 +164,20 @@ class StemPlayer extends AudioWorkletProcessor {
         for (const g of this.groups) {
           if (g.n >= g.hop) g.nextGrain(this.pos, this.speed);
           const mix = g.n < g.overlap ? g.fade[g.n] : 1;
-          const a = (g.start + g.n) * 2, b = (g.prev + g.hop + g.n) * 2;
+          const shifted = g.ratio !== 1 || g.prevRatio !== 1;
+          const a = shifted ? g.start + g.n * g.ratio : (g.start + g.n) * 2, b = shifted ? g.prev + (g.hop + g.n) * g.prevRatio : (g.prev + g.hop + g.n) * 2;
           for (const s of g.stems) {
             s.now += (s.gain - s.now) * 0.003;
             if (s.now < 1e-4) continue;
             const d = s.data;
             let x = 0, y = 0;
-            if (a >= 0 && a + 1 < d.length) { x = d[a] * mix; y = d[a + 1] * mix; }
-            if (mix < 1 && b >= 0 && b + 1 < d.length) { x += d[b] * (1 - mix); y += d[b + 1] * (1 - mix); }
+            if (shifted) {
+              x = between(d, a, 0) * mix; y = between(d, a, 1) * mix;
+              if (mix < 1) { x += between(d, b, 0) * (1 - mix); y += between(d, b, 1) * (1 - mix); }
+            } else {
+              if (a >= 0 && a + 1 < d.length) { x = d[a] * mix; y = d[a + 1] * mix; }
+              if (mix < 1 && b >= 0 && b + 1 < d.length) { x += d[b] * (1 - mix); y += d[b + 1] * (1 - mix); }
+            }
             x *= s.now / 32768; y *= s.now / 32768;
             l += x; r += y;
             const p = Math.abs(x) > Math.abs(y) ? Math.abs(x) : Math.abs(y);
