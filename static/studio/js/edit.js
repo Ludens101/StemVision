@@ -68,7 +68,28 @@ export function stretchNote(note, grid, steps, duration) {
   return { ...note, end: Math.min(duration, grid.timeAt(q / 4)) };
 }
 
-/** Undo and redo. A step is { part, before, after, pickedBefore, pickedAfter }. */
+/** Writes one chord over whatever is there from `start` to `end`. Equal neighbours become one. */
+export function putChord(chords, start, end, chord) {
+  const out = [];
+  const add = (c) => {
+    const last = out.at(-1);
+    if (c.end - c.start < 0.02) return;
+    if (last?.chord === c.chord && c.start - last.end < 0.02) out[out.length - 1] = { ...last, end: c.end };
+    else out.push(c);
+  };
+  for (const c of chords) if (c.start < start) add({ ...c, end: Math.min(c.end, start) });
+  add({ chord, start: round(start), end: round(end) });
+  for (const c of chords) if (c.end > end) add({ ...c, start: Math.max(c.start, end) });
+  return out;
+}
+/** Starts chord `i` at another time. The chord before it gives way, or fills the space. */
+export function moveChord(chords, i, start) {
+  const c = chords[i];
+  const list = start > c.start ? putChord(chords, c.start, start, chords[i - 1]?.chord ?? 'N.C.') : chords;
+  return putChord(list, start, c.end, c.chord);
+}
+
+/** Undo and redo. A step is { part, before, after, pickedBefore, pickedAfter }; part "chords" stands for the chords. */
 export class History {
   constructor() { this.clear(); }
   clear() { this.done = []; this.undone = []; }

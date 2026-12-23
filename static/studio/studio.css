@@ -234,7 +234,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .clock, .chords { display: grid; font-family: var(--face); font-variant-numeric: tabular-nums; }
 .clock { min-width: 104px; } .chords { min-width: 96px; }
 .clock .now, .chords .now { font-size: 27px; line-height: 1.05; font-weight: 600; min-height: 1.05em; }
-.chords .now { color: var(--lamp); }
+.chords .now { color: var(--lamp); background: none; border: 0; padding: 0; text-align: left; justify-self: start; }
+.chords .now:hover { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
 .sub { display: flex; gap: 10px; color: var(--dim); font-size: 13px; }
 .knob { display: grid; gap: 4px; }
 .knob .cap { font: 12px/1 var(--face); color: var(--dim); white-space: nowrap; }

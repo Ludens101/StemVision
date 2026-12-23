@@ -89,6 +89,52 @@ class Midi(unittest.TestCase):
         self.assertEqual([(round(n.start, 1), round(n.end, 1)) for n in got], [(1.0, 1.5), (1.5, 2.5)])
 
 
+class Chords(unittest.TestCase):
+    """A made-up song at 100 BPM whose chords are known."""
+
+    song = [("E5", 4), ("G5", 1), ("E5", 1), ("D5", 2), ("C", 4), ("B7", 4), ("Am", 4), ("Dsus4", 2), ("D", 2), ("Em7", 4)]
+    shapes = {"5": (0, 7, 12), "": (0, 7, 12, 16), "m": (0, 7, 12, 15), "7": (0, 7, 10, 16), "m7": (0, 7, 10, 15), "sus4": (0, 7, 12, 17)}
+
+    def make(self, folder, overtones=1.0):
+        beats, notes, truth, t = [round(0.5 + 0.6 * i, 3) for i in range(28)], {"guitar": [], "bass": []}, [], 0.5
+        size = int(18 * 22050)
+        audio = {"guitar": np.zeros(size), "bass": np.zeros(size)}
+        for name, length in self.song:
+            root = pipeline.NOTE_NAMES.index(name[0])
+            end = t + 0.6 * length
+            truth.append((name, t, end))
+            played = [("guitar", 48 + root + i) for i in self.shapes[name[1:]]] + [("bass", 36 + root)]
+            for stem, midi in played:
+                notes[stem].append({"midi": midi, "start": t, "end": end, "velocity": 90})
+                x = np.arange(int((end - t) * 22050)) / 22050
+                wave = sum(np.sin(2 * np.pi * 440 * 2 ** ((midi - 69) / 12) * k * x) / k ** overtones for k in range(1, 9))
+                audio[stem][int(t * 22050):][:len(x)] += wave * np.exp(-x)
+            t = end
+        for stem, y in audio.items():
+            sf.write(f"{folder}/{stem}.wav", y / 40, 22050)
+        return beats, notes, truth
+
+    def test_known_chords_are_found_on_the_beat(self):
+        for overtones in (1.0, 0.4):  # the second sounds like a distorted guitar
+            with tempfile.TemporaryDirectory() as d:
+                beats, notes, truth = self.make(d, overtones)
+                got = pipeline.analyze_chords(Path(d), ["guitar", "bass"], notes, beats, 100.0, 0.5, 18.0)
+            found = [c for c in got if c["chord"] != "N.C."]
+            self.assertEqual([c["chord"] for c in found], [name for name, _, _ in truth])
+            for c, (_, start, _) in list(zip(found, truth))[1:]:
+                self.assertAlmostEqual(c["start"], start, places=2)
+            self.assertEqual((got[0]["start"], got[-1]["end"]), (0, 18))
+            self.assertTrue(all(a["end"] == b["start"] for a, b in zip(got, got[1:])))
+
+    def test_silence_and_missing_beats(self):
+        with tempfile.TemporaryDirectory() as d:
+            for stem in ("guitar", "bass"):
+                sf.write(f"{d}/{stem}.wav", np.zeros(22050 * 5), 22050)
+            got = pipeline.analyze_chords(Path(d), ["guitar", "bass"], {}, [], 120.0, 0.0, 5.0)
+            self.assertEqual(got, [{"chord": "N.C.", "start": 0, "end": 5}])
+            self.assertEqual(pipeline.analyze_chords(Path(d), ["drums"], {}, [], 120.0, 0.0, 5.0), [])
+
+
 class Projects(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -184,7 +230,9 @@ class Projects(unittest.TestCase):
         mine = server.Note(midi=42, start=2, end=2.5, edited=True)
         server.api_update_notes("aaaa", "bass", server.NotesUpdate(notes=[mine]))
         new = [{"midi": 50, "start": 3.0, "end": 4.0, "velocity": 90}]
-        fresh = {"notes": {"guitar": new, "bass": new}, "drums": {}, "bpm": 90, "first_beat": 0, "beats": []}
+        fresh = {"notes": {"guitar": new, "bass": new}, "drums": {}, "bpm": 90, "first_beat": 0, "beats": [], "chords": []}
+        chord = {"chord": "F#m7", "start": 0, "end": 4}
+        server.api_update_chords("aaaa", server.ChordsUpdate(chords=[chord]))
         for keep, bass, edited in ((True, 42, ["bass"]), (False, 50, [])):
             done = threading.Event()
             with mock.patch.dict(server.JOBS, clear=True), mock.patch.object(server, "retranscribe_project", return_value=fresh):
@@ -194,6 +242,14 @@ class Projects(unittest.TestCase):
             saved = json.loads(meta.read_text(encoding="utf-8"))
             self.assertEqual([saved["notes"][p][0]["midi"] for p in ("guitar", "bass")], [50, bass])
             self.assertEqual((saved["edited_parts"], saved["bpm"]), (edited, 90))
+            self.assertEqual((saved["chords"], saved["chords_edited"]), ([chord], True) if keep else ([], False))
+
+    def test_chord_names_are_checked(self):
+        for name in ("C", "A#m7b5", "N.C.", "Gsus4"):
+            server.Chord(chord=name, start=0, end=1)
+        for name in ("H", "Cfoo", "", "<b>"):
+            with self.assertRaises(ValueError):
+                server.Chord(chord=name, start=0, end=1)
 
     def test_renaming_a_song(self):
         server.api_rename("aaaa", server.SongName(title=" Vol. 2: Live ", artist="AC/DC"))

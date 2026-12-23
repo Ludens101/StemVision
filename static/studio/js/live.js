@@ -100,22 +100,37 @@ function barLines(v, y0, y1, beats = true) {
   }
 }
 
+/** The chord names that fit above the music: { chord, label, x, w }. Leaves ctx.font set for drawing them. */
+function chordLabels(v, ctx) {
+  const out = [];
+  let end = -1e9;
+  ctx.font = `700 17px ${FONT}`;
+  for (const chord of v.scene.chords) {
+    if (chord.end < v.t0 || chord.start > v.t1) continue;
+    const label = v.scene.key.chord(chord.chord);
+    if (!label) continue;
+    const x = Math.max(v.left + 4, v.x(chord.start)), w = ctx.measureText(label).width;
+    if (x < end + 8) continue;
+    out.push({ chord, label, x, w });
+    end = x + w;
+  }
+  return out;
+}
+/** The chord whose name is under a point. */
+export function chordAt(canvas, v, scene, x, y) {
+  if (y > 28) return null;
+  return chordLabels({ ...v, scene }, canvas.getContext('2d')).find((c) => x >= c.x - 5 && x <= c.x + c.w + 5)?.chord || null;
+}
+
 function drawHeader(v) {
-  const { ctx, scene: { grid, chords, key }, theme } = v;
+  const { ctx, scene: { grid }, theme } = v;
   scrolling(v, () => {
     const from = Math.max(0, grid.barAt(v.t0)), to = grid.barAt(v.t1);
     v.font(11, 400); ctx.fillStyle = theme.soft; ctx.textAlign = 'left';
     for (let b = from; b <= to; b++) ctx.fillText(b + 1, v.x(grid.barTime(b)) + 4, 43);
-    v.font(17, 700);
-    let end = -1e9;
-    for (const c of v.visible(chords)) {
-      const label = key.chord(c.chord);
-      if (!label) continue;
-      const x = Math.max(v.left + 4, v.x(c.start)), w = ctx.measureText(label).width;
-      if (x < end + 8) continue;
+    for (const { chord: c, label, x } of chordLabels(v, ctx)) {
       ctx.fillStyle = v.t >= c.start && v.t < c.end ? theme.needle : theme.ink;
       ctx.fillText(label, x, 14);
-      end = x + w;
     }
   });
 }

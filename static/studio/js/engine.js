@@ -202,17 +202,20 @@ export class Engine {
   setClick(on) { this.clickOn = on; this.#send({ type: 'click', on }); }
   async setSink(id) { this.sinkId = id; await this.ctx?.setSinkId?.(id); }
 
-  /** A short plucked note, to hear the pitch of a note being edited. */
-  async pluck(midi) {
+  /** Short plucked notes, to hear the note or chord being edited. */
+  async pluck(...midis) {
     await this.start();
     const now = this.ctx.currentTime;
     this.plucked?.gain.cancelScheduledValues(now).setTargetAtTime(0, now, 0.01);
-    const osc = new OscillatorNode(this.ctx, { type: 'triangle', frequency: 440 * 2 ** ((midi - 69) / 12) });
     this.plucked = new GainNode(this.ctx, { gain: 0 });
-    this.plucked.gain.setTargetAtTime(0.35, now, 0.004);
+    this.plucked.gain.setTargetAtTime(0.35 / Math.sqrt(midis.length), now, 0.004);
     this.plucked.gain.setTargetAtTime(0, now + 0.05, 0.18);
-    osc.connect(this.plucked).connect(this.master);
-    osc.start(now); osc.stop(now + 1);
+    this.plucked.connect(this.master);
+    for (const midi of midis) {
+      const osc = new OscillatorNode(this.ctx, { type: 'triangle', frequency: 440 * 2 ** ((midi - 69) / 12) });
+      osc.connect(this.plucked);
+      osc.start(now); osc.stop(now + 1);
+    }
   }
 
   async testTone() {

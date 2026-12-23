@@ -810,10 +810,10 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
     }, round(bpm, 1), first_beat, beats
 
 
-def analyze_chords_and_key(stems_dir: Path, stem_names: List[str]) -> Tuple[List[Dict], str]:
+def analyze_key(stems_dir: Path, stem_names: List[str]) -> str:
     import librosa
 
-    # Combine harmonic stems (guitar + piano + bass + other) for rock-solid chord detection
+    # All pitched stems except the voice
     harmonic_names = [s for s in ("guitar", "piano", "bass", "other") if s in stem_names]
     y_mix = None
     sr = 22050
@@ -823,11 +823,10 @@ def analyze_chords_and_key(stems_dir: Path, stem_names: List[str]) -> Tuple[List
         y_mix = y * weight if y_mix is None else (y_mix + y * weight)
 
     if y_mix is None or len(y_mix) == 0:
-        return [], "Unknown"
+        return "Unknown"
 
     hop = 2048  # ~93 ms per frame
     chroma = librosa.feature.chroma_cqt(y=y_mix, sr=sr, hop_length=hop)
-    times = librosa.times_like(chroma, sr=sr, hop_length=hop)
 
     # Krumhansl-Schmuckler key estimation
     maj_prof = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
@@ -841,51 +840,141 @@ def analyze_chords_and_key(stems_dir: Path, stem_names: List[str]) -> Tuple[List
             best_corr, best_key = cmaj, f"{NOTE_NAMES[r]} major"
         if cmin > best_corr:
             best_corr, best_key = cmin, f"{NOTE_NAMES[r]} minor"
+    return best_key
 
-    # Chord templates (Major, Minor, Power 5th)
-    templates = []
-    labels = []
-    for r in range(12):
-        for suffix, intervals in [("", (0, 4, 7)), ("m", (0, 3, 7)), ("5", (0, 7))]:
-            vec = np.zeros(12)
-            for iv in intervals:
-                vec[(r + iv) % 12] = 1.0
-            vec /= np.linalg.norm(vec)
-            templates.append(vec)
-            labels.append(f"{NOTE_NAMES[r]}{suffix}")
-    T_mat = np.stack(templates, axis=0)  # (36, 12)
 
-    # Smooth chromagram over ~0.65s window to prevent chord jitter
-    from scipy.ndimage import uniform_filter1d
-    chroma_smooth = uniform_filter1d(chroma, size=7, axis=1)
-    norms = np.linalg.norm(chroma_smooth, axis=0, keepdims=True) + 1e-8
-    scores = T_mat @ (chroma_smooth / norms)
-    energy = chroma_smooth.sum(axis=0)
-    e_thresh = float(np.percentile(energy, 15)) * 0.6
+CHORD_VERSION = 2  # stored with a song, so the UI can offer to update chords found by an older method
+CHORD_TYPES = {  # intervals, and how much better than a simpler chord it has to fit
+    "": ((0, 4, 7), 0.03),
+    "m": ((0, 3, 7), 0.03),
+    "5": ((0, 7), 0.0),
+    "7": ((0, 4, 7, 10), 0.09),
+    "m7": ((0, 3, 7, 10), 0.09),
+    "sus4": ((0, 5, 7), 0.09),
+    "sus2": ((0, 2, 7), 0.09),
+}
 
-    raw_chords = []
-    for i in range(chroma_smooth.shape[1]):
-        if energy[i] < e_thresh:
-            raw_chords.append("N.C.")
+
+def _chord_steps(beats: List[float], bpm: float, first_beat: float, duration: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Edges of all half beats from 0 to the end of the song, and which of them are whole beats."""
+    if len(beats) < 2:
+        beats = np.arange(first_beat, duration + 60.0 / bpm, 60.0 / bpm)
+    b = np.asarray(beats, dtype=float)
+    gaps = np.diff(b)
+    before = np.arange(b[0], 0, -np.median(gaps[:8]))[:0:-1]
+    after = np.arange(b[-1], duration, np.median(gaps[-8:]))[1:]
+    b = np.concatenate([before, b, after])
+    edges = np.sort(np.concatenate([b, (b[1:] + b[:-1]) / 2]))
+    whole = np.isin(edges, b)
+    keep = (edges > 0.05) & (edges < duration - 0.05)
+    return np.concatenate([[0.0], edges[keep], [duration]]), np.concatenate([[True], whole[keep]])
+
+
+def _pitch_time(notes: List[Dict], edges: np.ndarray) -> np.ndarray:
+    """How much of each step every pitch class sounds, weighted by loudness: (12, steps)."""
+    out = np.zeros((12, len(edges) - 1))
+    for n in notes:
+        first = max(0, int(np.searchsorted(edges, n["start"], "right")) - 1)
+        for i in range(first, min(int(np.searchsorted(edges, n["end"])), out.shape[1])):
+            overlap = min(edges[i + 1], n["end"]) - max(edges[i], n["start"])
+            if overlap > 0.03:
+                out[n["midi"] % 12, i] += overlap / (edges[i + 1] - edges[i]) * n.get("velocity", 80) / 90
+    return out
+
+
+def analyze_chords(
+    stems_dir: Path,
+    stem_names: List[str],
+    notes: Dict[str, List[Dict]],
+    beats: List[float],
+    bpm: float,
+    first_beat: float,
+    duration: float,
+) -> List[Dict]:
+    """
+    One chord per half beat, then the likeliest path through them, where every change has a price and one
+    between two beats a higher price. The transcribed notes decide the type of chord: in the plain spectrum the
+    overtones of a distorted guitar look like thirds and sevenths. The spectrum and the bass help with the root.
+    """
+    import librosa
+
+    sr, hop = 22050, 512
+
+    def _mix(names):
+        parts = [librosa.load(str(stems_dir / f"{n}.wav"), sr=sr, mono=True)[0] for n in names if n in stem_names]
+        size = max(map(len, parts), default=0)
+        return sum((np.pad(y, (0, size - len(y))) for y in parts), np.zeros(size, dtype=np.float32))
+
+    upper_names = ("guitar", "piano", "other")
+    upper, bass = _mix(upper_names), _mix(("bass",))
+    size = max(len(upper), len(bass))
+    if size < sr or duration < 1:
+        return []
+    upper, bass = (np.pad(y, (0, size - len(y))) for y in (upper, bass))
+    edges, whole = _chord_steps(beats, bpm, first_beat, duration)
+    frames = librosa.time_to_frames(edges, sr=sr, hop_length=hop)
+
+    def _per_step(m):
+        last = m.shape[-1]
+        return np.stack([m[..., min(a, last - 1):max(a + 1, b)].mean(axis=-1) for a, b in zip(frames[:-1], frames[1:])], axis=-1)
+
+    def _chroma(y, low, octaves):
+        return _per_step(librosa.feature.chroma_cqt(
+            y=y, sr=sr, hop_length=hop, norm=None, fmin=librosa.note_to_hz(low), n_octaves=octaves))
+
+    spectrum = np.sqrt(_chroma(upper, "C2", 5))
+    spectrum -= spectrum.min(axis=0)
+    spectrum /= np.linalg.norm(spectrum, axis=0) + 1e-9
+    low = _chroma(bass, "C1", 3)
+    low /= low.max(axis=0) + 1e-9
+    level = _per_step(librosa.feature.rms(y=upper + bass, frame_length=2048, hop_length=hop)[0])
+    silent = level <= max(1e-4, float(np.percentile(level, 95)) * 0.02)
+
+    played = 0.7 * _pitch_time(notes.get("bass", []), edges)
+    for name in upper_names:
+        played += _pitch_time(notes.get(name, []), edges)
+    certain = np.minimum(1, np.linalg.norm(played, axis=0) / 0.3)  # few or no notes: rely on the spectrum
+    played = np.sqrt(played)
+    played *= certain / (np.linalg.norm(played, axis=0) + 1e-9)
+
+    labels, scores = [], []
+    weight = {0: 1.0, 7: 0.8, 10: 0.6}
+    for root in range(12):
+        for suffix, (intervals, price) in CHORD_TYPES.items():
+            by_notes, by_spectrum = np.zeros(12), np.zeros(12)
+            for i in intervals:
+                by_notes[(root + i) % 12] = weight.get(i, 0.7)
+            # Any note rings with overtones a fifth and a major third up
+            for i, w in ((0, 1.0), (7, 0.8), (4, 0.7 if 4 in intervals else 0.2), (3, 0.6 if 3 in intervals else 0.0)):
+                by_spectrum[(root + i) % 12] = w
+            labels.append(f"{NOTE_NAMES[root]}{suffix}")
+            scores.append(
+                by_notes / np.linalg.norm(by_notes) @ played
+                + 0.5 * (by_spectrum / np.linalg.norm(by_spectrum) @ spectrum)
+                + 0.2 * low[root] - price
+            )
+    labels.append("N.C.")
+    fit = np.vstack([12.0 * np.array(scores), np.where(silent, 999.0, -999.0)])
+
+    total, came_from = fit[:, 0], []
+    for i in range(1, fit.shape[1]):
+        best = int(total.argmax())
+        switched = total[best] - (4.0 if whole[i] else 5.8)
+        stay = total >= switched
+        came_from.append(np.where(stay, np.arange(len(labels)), best))
+        total = fit[:, i] + np.where(stay, total, switched)
+    path = [int(total.argmax())]
+    for prev in reversed(came_from):
+        path.append(int(prev[path[-1]]))
+
+    chords: List[Dict] = []
+    for i, k in enumerate(reversed(path)):
+        end = round(float(edges[i + 1]), 3)
+        if chords and chords[-1]["chord"] == labels[k]:
+            chords[-1]["end"] = end
         else:
-            raw_chords.append(labels[int(np.argmax(scores[:, i]))])
-
-    # Merge consecutive identical chords (min duration 0.35s)
-    chords_out: List[Dict] = []
-    cur = None
-    for i, ch in enumerate(raw_chords):
-        t = float(times[i])
-        t_next = float(times[i + 1]) if i + 1 < len(times) else t + 0.1
-        if cur and cur["chord"] == ch:
-            cur["end"] = round(t_next, 2)
-        else:
-            if cur and (cur["end"] - cur["start"]) >= 0.35:
-                chords_out.append(cur)
-            cur = {"chord": ch, "start": round(t, 2), "end": round(t_next, 2)}
-    if cur and (cur["end"] - cur["start"]) >= 0.35:
-        chords_out.append(cur)
-
-    return chords_out, best_key
+            chords.append({"chord": labels[k], "start": round(float(edges[i]), 3), "end": end})
+    return chords
 
 
 # =============================================================================
@@ -927,8 +1016,8 @@ def retranscribe_project(
     ui_lang: str = "en",
 ) -> Dict:
     """
-    Notes, drums and beats once more from the saved stems, without separating the song again.
-    Returns the changed fields of analysis.json; lyrics and everything else stay as they are.
+    Notes, drums, beats and chords once more from the saved stems, without separating the song again.
+    Returns the changed fields of analysis.json; lyrics, key and everything else stay as they are.
     """
     stems_dir = project_dir / "stems"
     notes, engine = transcribe_melodic_stems(
@@ -937,9 +1026,13 @@ def retranscribe_project(
     if progress_cb:
         progress_cb(70, "Аналіз ударних і долей..." if ui_lang == "uk" else "Analyzing drums and beats...")
     drums, bpm, first_beat, beats = analyze_clean_drums(stems_dir / "drums.wav")
+    if progress_cb:
+        progress_cb(90, "Розпізнавання акордів..." if ui_lang == "uk" else "Finding the chords...")
+    chords = analyze_chords(stems_dir, data["stems"], notes, beats, bpm, first_beat, data["duration"])
     return {
         "notes": notes, "transcriber": engine,
         "drums": drums, "bpm": bpm, "first_beat": first_beat, "beats": beats,
+        "chords": chords, "chord_version": CHORD_VERSION,
     }
 
 
@@ -1005,7 +1098,8 @@ def run_full_pipeline(
             if uk else "Analyzing clean drums (Kick/Snare/Toms/Hi-Hat), BPM, musical key & chords..."
         )
     drums_hits, bpm, first_beat, beats = analyze_clean_drums(stems_dir / "drums.wav")
-    chords, musical_key = analyze_chords_and_key(stems_dir, stem_names)
+    chords = analyze_chords(stems_dir, stem_names, notes_by_stem, beats, bpm, first_beat, duration)
+    musical_key = analyze_key(stems_dir, stem_names)
 
     # Remove giant raw original.wav after stems are ready (stems sum to original!)
     try:
@@ -1037,6 +1131,7 @@ def run_full_pipeline(
         "notes": notes_by_stem,
         "drums": drums_hits,
         "chords": chords,
+        "chord_version": CHORD_VERSION,
         "lyrics": lyrics,
         "warnings": warnings,
     }

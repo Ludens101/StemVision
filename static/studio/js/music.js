@@ -132,8 +132,20 @@ export class Key {
   note(midi) { const s = this.spell(midi); return LETTERS[s.step] + SIGNS[s.alter] + (Math.floor(s.row / 7) - 1); }
   chord(label) {
     const m = /^([A-G])(#?)(.*)$/.exec(label);
-    return !m || label === 'N.C.' ? '' : this.pitchClass(PC[m[1]] + (m[2] ? 1 : 0)) + m[3];
+    return !m || label === 'N.C.' ? '' : this.pitchClass(PC[m[1]] + (m[2] ? 1 : 0)) + m[3].replace('b5', '♭5');
   }
+}
+
+/** Chord types that can be chosen by hand, with their notes above the root. */
+export const CHORDS = {
+  '': [0, 4, 7], m: [0, 3, 7], 5: [0, 7, 12], 7: [0, 4, 7, 10], m7: [0, 3, 7, 10], maj7: [0, 4, 7, 11], sus2: [0, 2, 7], sus4: [0, 5, 7],
+  6: [0, 4, 7, 9], m6: [0, 3, 7, 9], add9: [0, 4, 7, 14], dim: [0, 3, 6], aug: [0, 4, 8], m7b5: [0, 3, 6, 10],
+};
+export const ROOTS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+/** "F#m7" -> { root: "F#", type: "m7" }, or null for "N.C." */
+export function splitChord(label) {
+  const m = /^([A-G]#?)(.*)$/.exec(label);
+  return m && { root: m[1], type: m[2] };
 }
 
 // ---------------------------------------------------------------- notes

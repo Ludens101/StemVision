@@ -4,7 +4,7 @@
 <pre id="result">running</pre>
 <script type="module">
 // Tests of the studio's music logic. test_frontend.py runs this page in a hidden browser.
-import { History, holdPlaces, joined, moveTo, putNote, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
+import { History, holdPlaces, joined, moveChord, moveTo, putChord, putNote, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
 import { layout, noteAt } from '/static/studio/js/live.js';
 import { Grid, TUNINGS, detectTuning, fingering, mergeRepeats, quantize } from '/static/studio/js/music.js';
 
@@ -99,6 +99,18 @@ const tests = {
     same([h.redo().after === c, h.undone.length], [true, 1]);
     h.add({ part: 'bass', before: c, after: d });
     same(h.redo(), undefined);
+  },
+  'chords stay in one unbroken line when edited'() {
+    const c = (chord, start, end) => ({ chord, start, end });
+    const list = [c('E5', 0, 4), c('A5', 4, 8), c('E5', 8, 12)];
+    same(putChord(list, 4, 8, 'Am7'), [c('E5', 0, 4), c('Am7', 4, 8), c('E5', 8, 12)]);
+    same(putChord(list, 6, 8, 'D'), [c('E5', 0, 4), c('A5', 4, 6), c('D', 6, 8), c('E5', 8, 12)]);
+    same(putChord(list, 5, 6, 'D').map((x) => x.chord), ['E5', 'A5', 'D', 'A5', 'E5']);
+    same(putChord(list, 4, 8, 'E5'), [c('E5', 0, 12)]);
+    same(moveChord(list, 1, 5), [c('E5', 0, 5), c('A5', 5, 8), c('E5', 8, 12)]);
+    same(moveChord(list, 1, 3), [c('E5', 0, 3), c('A5', 3, 8), c('E5', 8, 12)]);
+    same(moveChord(list, 0, 1)[0], c('N.C.', 0, 1));
+    same(list[1], c('A5', 4, 8));
   },
   'deleting removes only the chosen notes'() {
     const raw = [N(50, 1, 2), N(50, 1, 2)];

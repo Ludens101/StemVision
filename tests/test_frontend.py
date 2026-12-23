@@ -38,14 +38,18 @@ class Frontend(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
-            page = subprocess.run(
-                [find_browser(), "--headless", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
-                 "--virtual-time-budget=10000", "--dump-dom", f"http://127.0.0.1:{server.server_port}/tests/ui.html"],
-                capture_output=True, timeout=60,
-            ).stdout.decode("utf-8", "replace")
-        found = re.search(r'<pre id="result">(.*?)</pre>', page, re.S)
-        result = html.unescape(found[1]) if found else f"no page: {page[:300]}"
+        url = f"http://127.0.0.1:{server.server_port}/tests/ui.html"
+        for _ in range(3):  # a busy computer can make the browser quit before it opens the page
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+                run = subprocess.run(
+                    [find_browser(), "--headless", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
+                     "--virtual-time-budget=10000", "--dump-dom", url],
+                    capture_output=True, timeout=60,
+                )
+            found = re.search(r'<pre id="result">(.*?)</pre>', run.stdout.decode("utf-8", "replace"), re.S)
+            if found:
+                break
+        result = html.unescape(found[1]) if found else f"no page: {run.stderr.decode('utf-8', 'replace')[-500:]}"
         self.assertTrue(result.startswith("OK"), result)
 
 

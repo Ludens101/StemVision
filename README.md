@@ -12,11 +12,12 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 
 - **One sheet per part**: scrolling TAB, staff, piano roll or drum hits, big follow-along lyrics, a full written score to print, or a note list.
 - **Practice tools**: 30–150% speed **without changing the pitch**, gapless loops (drag across the bar numbers), a metronome that follows the song's real beats, a one-bar count-in before playing and before each loop, mute/solo/volume per part.
+- **Chords on the beat**: major, minor, power, 7th, m7 and sus chords, found from the transcribed notes and the bass. Click a chord to change its name or start, everywhere in the song if you like.
 - **Speed trainer**: repeats a loop and plays it a little faster each time, for example from 60% to 100% in steps of 5%.
 - **Sections**: name the verse, chorus or solo, then jump there or loop it with a click.
 - **Song names**: give a song a proper title and artist in the *Library*; downloads use them too.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
-- **Transcribe again**: rewrites the notes, drums and beats of a saved song from its separated audio in seconds, without touching the lyrics. Parts you edited by hand can keep their notes. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
+- **Transcribe again**: rewrites the notes, drums, beats and chords of a saved song from its separated audio in seconds, without touching the lyrics. Notes and chords you edited by hand can be kept. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
 - **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits cannot be edited yet.
 - **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
 
@@ -56,7 +57,7 @@ The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also 
 2. **Stem Separation** — Runs Meta's **Demucs** (`htdemucs_6s` or `htdemucs`) via PyTorch (CUDA or CPU).
 3. **Note Transcription** — Runs Spotify's **Basic Pitch** (`nmp.onnx`) via ONNX Runtime on each melodic stem.
 4. **Drum & Rhythm Analysis** — Extracts BPM, downbeat alignment, and 4-piece multi-label drum hits from the isolated drum stem.
-5. **Key & Chord Detection** — Estimates musical key (Krumhansl-Schmuckler) and time-aligned chord timeline via CQT chroma templates.
+5. **Key & Chord Detection** — Estimates the key (Krumhansl-Schmuckler), and one chord per half beat from the transcribed notes, the CQT spectrum and the bass, smoothed with Viterbi.
 6. **Vocal Lyrics** — Runs **Faster-Whisper** (`small`, `medium`, `large-v3-turbo`, or `base`) on the isolated vocal stem with word timestamps.
 
 ---

@@ -295,7 +295,7 @@ def _update_project(pdir: Path, change: Callable[[Dict], Dict]) -> Dict:
 
 @app.post("/api/projects/{project_id}/retranscribe")
 def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = True):
-    """Parts whose notes were edited by hand keep them, unless keep_edited is false."""
+    """Notes and chords edited by hand are kept, unless keep_edited is false."""
     pid = _safe_id(project_id)
     pdir = PROJECTS_DIR / pid
     meta_file = pdir / "analysis.json"
@@ -313,7 +313,10 @@ def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = T
         def _merge(saved: Dict) -> Dict:
             edited = saved.get("edited_parts", []) if keep_edited else []
             notes = {**fresh["notes"], **{part: saved["notes"][part] for part in edited}}
-            return {**fresh, "notes": notes, "edited_parts": edited}
+            merged = {**fresh, "notes": notes, "edited_parts": edited, "chords_edited": False}
+            if keep_edited and saved.get("chords_edited"):
+                merged |= {"chords": saved["chords"], "chords_edited": True}
+            return merged
 
         _update_project(pdir, _merge)
 
@@ -462,6 +465,25 @@ def api_update_notes(project_id: str, part: str, payload: NotesUpdate):
 
     data = _update_project(pdir, _merge)
     return {"midi_files": data["midi_files"], "edited_parts": data["edited_parts"]}
+
+
+class Chord(BaseModel):
+    chord: str = Field(pattern=r"^(N\.C\.|[A-G]#?(m|5|7|m7|maj7|6|m6|sus2|sus4|add9|dim|aug|m7b5)?)$")
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(ge=0, allow_inf_nan=False)
+
+
+class ChordsUpdate(BaseModel):
+    chords: List[Chord] = Field(max_length=20000)
+
+
+@app.post("/api/projects/{project_id}/chords")
+def api_update_chords(project_id: str, payload: ChordsUpdate):
+    pid = _safe_id(project_id)
+    _refuse_if_busy(pid)  # a running transcription would overwrite these when it ends
+    chords = [c.model_dump() for c in sorted(payload.chords, key=lambda c: c.start) if c.end > c.start]
+    _save_fields(pid, {"chords": chords, "chords_edited": True})
+    return {"chords_edited": True}
 
 
 @app.post("/api/projects/{project_id}/reanalyze-drums")

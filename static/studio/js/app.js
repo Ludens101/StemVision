@@ -1,9 +1,9 @@
 /* StemVision studio: wires the page, the audio engine and the notation together. */
-import { History, holdPlaces, joined, moveTo, putNote, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
+import { History, holdPlaces, joined, moveChord, moveTo, putChord, putNote, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
 import { Engine } from './engine.js';
 import { lang, setLang, songLanguages, t, translatePage } from './i18n.js';
-import { NEEDLE, drawLive, layout, noteAt } from './live.js';
-import { DRUMS, Grid, Key, MAX_FRET, PARTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize } from './music.js';
+import { NEEDLE, chordAt, drawLive, layout, noteAt } from './live.js';
+import { CHORDS, DRUMS, Grid, Key, MAX_FRET, PARTS, ROOTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize, splitChord } from './music.js';
 import { buildScore } from './score.js';
 
 const $ = (id) => document.getElementById(id);
@@ -164,7 +164,7 @@ function showPart() {
     $('positionSel').replaceChildren(...[['auto', 'posAuto'], ['low', 'posLow'], ['mid', 'posMid']].map(([v, k]) => h('option', { value: v }, t(k))));
     $('positionSel').value = prefs.position[part];
   }
-  $('updateBtn').hidden = !grid.approximate;
+  $('updateBtn').hidden = !grid.approximate && project.chord_version >= 2;
   $('editNotesBtn').hidden = part === 'drums' || editing;
   $('editLyricsBtn').hidden = part !== 'vocals';
   $('printBtn').hidden = m !== 'score';
@@ -656,7 +656,8 @@ function commit(notes, pick, join) {
 function undo(redo) {
   if (songBusy()) return;
   const step = redo ? edits.redo() : edits.undo();
-  if (step) useNotes(step.part, redo ? step.after : step.before, redo ? step.pickedAfter : step.pickedBefore);
+  if (step?.part === 'chords') useChords(redo ? step.after : step.before);
+  else if (step) useNotes(step.part, redo ? step.after : step.before, redo ? step.pickedAfter : step.pickedBefore);
 }
 
 /** Changes the selected note. change(note) returns its new values, or nothing when that is not possible. */
@@ -800,10 +801,102 @@ function editKey(e) {
   return true;
 }
 
+// ---------------------------------------------------------------- chord editor
+
+function useChords(chords) {
+  project.chords = chords;
+  for (const name of Object.keys(cache)) if (name.startsWith('scene')) delete cache[name];
+  saveChords();
+  const top = $('page').scrollTop;
+  showPart();
+  $('page').scrollTop = top;
+}
+function commitChords(chords, message) {
+  if (songBusy()) { toast(t('eBusy')); return; }
+  const before = project.chords || [];
+  edits.add({ part: 'chords', before, after: chords });
+  useChords(chords);
+  const step = edits.done.at(-1);
+  toast(message, t('undo'), () => { if (edits.done.at(-1) === step) undo(false); });
+}
+const placeHalf = (time) => place(time) + ((grid.beatAt(time) + 0.02) % 1 > 0.4 ? '½' : '');
+const halfBeat = (time) => Math.max(0, grid.timeAt(Math.round(grid.beatAt(time) * 2) / 2));
+
+/** Opens the editor for one chord, or for a gap between chords. */
+function openChord(time) {
+  if (!project || $('play').disabled) return;
+  if (songBusy()) { toast(t('eBusy')); return; }
+  let list = project.chords || [];
+  if (!list.some((c) => time >= c.start && time < c.end)) { // a stretch without any chord: treat it as one
+    const start = list.findLast((c) => c.end <= time)?.end ?? 0, end = list.find((c) => c.start > time)?.start ?? project.duration;
+    list = putChord(list, start, end, 'N.C.');
+  }
+  const i = list.findIndex((c) => time >= c.start && time < c.end), c = list[i];
+  if (!c) return;
+  const now = halfBeat(engine.time()), within = now > c.start + 0.1 && now < c.end - 0.1;
+  const same = list.filter((x) => x.chord === c.chord).length, old = splitChord(c.chord);
+  const types = Object.keys(CHORDS);
+  const typeName = (v) => ({ '': t('ch_major'), m: t('ch_minor'), 5: t('ch_power') }[v] ?? v.replace('b5', '♭5'));
+  let start = c.start;
+
+  $('chordRoot').replaceChildren(h('option', { value: '' }, t('chordNone')), ...ROOTS.map((r, pc) => h('option', { value: r }, key.pitchClass(pc))));
+  $('chordRoot').value = old?.root ?? '';
+  const order = ['', 'm', '5', '7', 'm7'], rest = types.filter((v) => !order.includes(v));
+  $('chordType').replaceChildren(...[...order, ...rest].map((v) => h('option', { value: v }, typeName(v))));
+  $('chordType').value = old?.type ?? '';
+  $('chordHere').checked = $('chordAll').checked = false;
+  $('chordHere').parentElement.hidden = !within;
+  $('chordHereText').textContent = t('chordHere', { bar: placeHalf(now) });
+  $('chordAll').parentElement.hidden = same < 2 || !old;
+  $('chordAllText').textContent = t('chordAll', { name: key.chord(c.chord), n: same });
+  $('chordRemove').hidden = !old;
+
+  const chosen = () => ($('chordRoot').value ? $('chordRoot').value + $('chordType').value : 'N.C.');
+  const show = () => {
+    const here = $('chordHere').checked;
+    $('chordHead').textContent = t('chordHead', { bar: placeHalf(here ? now : start) });
+    $('chordPlace').textContent = placeHalf(here ? now : start);
+    $('chordType').disabled = !$('chordRoot').value;
+    $('chordEarlier').disabled = here || !i || start <= list[i - 1].start + 0.1;
+    $('chordLater').disabled = here || start >= halfBeat(c.end - 0.3);
+    $('chordAll').disabled = here;
+    if (here) $('chordAll').checked = false;
+  };
+  const listen = () => {
+    show();
+    const root = ROOTS.indexOf($('chordRoot').value);
+    if (root >= 0) engine.pluck(...CHORDS[$('chordType').value].map((n) => 48 + root + n)).catch(() => {});
+  };
+  const step = (d) => {
+    const next = Math.max(0, grid.timeAt((Math.round(grid.beatAt(start) * 2) + d) / 2));
+    if (next < c.end - 0.1 && next > (list[i - 1]?.start ?? -1) + 0.05) start = next;
+    show();
+  };
+  $('chordRoot').onchange = $('chordType').onchange = listen;
+  $('chordHere').onchange = show;
+  $('chordEarlier').onclick = () => step(-1);
+  $('chordLater').onclick = () => step(1);
+  $('chordRemove').onclick = () => {
+    $('chordDlg').close();
+    commitChords(putChord(list, c.start, c.end, list[i - 1]?.chord ?? 'N.C.'), t('chordRemoved'));
+  };
+  $('chordForm').onsubmit = () => {
+    const name = chosen(), here = $('chordHere').checked;
+    let next = here || Math.abs(start - c.start) < 0.02 ? list : moveChord(list, i, start);
+    if ($('chordAll').checked) for (const x of next.filter((x) => x.chord === c.chord)) next = putChord(next, x.start, x.end, name);
+    next = putChord(next, here ? now : start, c.end, name);
+    if (JSON.stringify(next) !== JSON.stringify(project.chords)) commitChords(next, t('chordSaved', { name: key.chord(name) || t('chordNone') }));
+  };
+  show();
+  $('chordDlg').showModal();
+  $('chordRoot').focus();
+}
+
 // Every change is saved right away, one request at a time. Only the newest version of a part is sent.
-const unsaved = new Map(); // "song/part" -> notes
+const unsaved = new Map(); // "song/part" -> notes, or "song/chords" -> chords
 let saving = null, saveError = '';
 function saveNotes(p) { unsaved.set(`${project.id}/${p}`, project.notes[p]); sendNotes(); }
+function saveChords() { unsaved.set(`${project.id}/chords`, project.chords); sendNotes(); }
 function sendNotes() {
   if (!unsaved.size) return;
   if (saveError) $('toast').replaceChildren(); // the message about it
@@ -815,7 +908,8 @@ async function sendAll() {
   try {
     while (unsaved.size) {
       const [name, notes] = unsaved.entries().next().value, [id, p] = name.split('/');
-      const answer = await api(`/api/projects/${id}/notes/${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes }) });
+      const [path, body] = p === 'chords' ? [p, { chords: notes }] : [`notes/${p}`, { notes }];
+      const answer = await api(`/api/projects/${id}/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (unsaved.get(name) === notes) unsaved.delete(name);
       if (project?.id === id) { Object.assign(project, answer); showExports(); }
     }
@@ -1036,8 +1130,9 @@ async function retranscribe() {
   $('viewMenu').open = false;
   if (songBusy()) return;
   await saving;
-  if (!project.edited_parts?.length) { startAgain(true); return; }
-  $('againText').textContent = t('againText', { parts: project.edited_parts.map((p) => t(p)).join(', ') });
+  const mine = [...(project.edited_parts || []), ...(project.chords_edited ? ['chords'] : [])];
+  if (!mine.length) { startAgain(true); return; }
+  $('againText').textContent = t('againText', { parts: mine.map((p) => t(p)).join(', ') });
   $('againDlg').showModal();
 }
 async function startAgain(keep) {
@@ -1111,25 +1206,28 @@ $('countIn').onclick = () => setCountIn(!engine.countIn);
 $('volume').oninput = (e) => { prefs.volume = e.target.value / 100; engine.setVolume(prefs.volume); savePrefs(); };
 $('resetMix').onclick = () => { for (const p of parts) mix[p] = { volume: 1, mute: false, solo: false }; buildMixer(); applyMix(); showPart(); };
 
+const chordUnder = (x, y) => { const scene = liveScene(); return chordAt($('live'), layout($('live'), scene, engine.time(), prefs.zoom), scene, x, y); };
 // Drag the live view sideways to scrub, or use the wheel to zoom
 $('live').onpointerdown = (e) => {
   if (e.button) return;
   const cv = $('live'), x0 = e.clientX, t0 = engine.time(), x = e.offsetX, y = e.offsetY;
   cv.setPointerCapture(e.pointerId);
-  if (editing && dragNote(e, x, y)) return;
+  const chord = chordUnder(x, y);
+  if (editing && !chord && dragNote(e, x, y)) return;
   let moved = false;
   cv.onpointermove = (ev) => { if (moved || Math.abs(ev.clientX - x0) > 4) { moved = true; seek(t0 - ((ev.clientX - x0) / cv.clientWidth) * prefs.zoom); } };
   cv.onpointerup = cv.onpointercancel = (ev) => {
     cv.onpointermove = cv.onpointerup = cv.onpointercancel = null;
     if (moved || ev.type !== 'pointerup') return;
-    if (editing) clickEmpty(x, y);
+    if (chord) openChord(chord.start);
+    else if (editing) clickEmpty(x, y);
     else { const box = cv.getBoundingClientRect(); seek(t0 + ((ev.clientX - box.left) / box.width - NEEDLE) * prefs.zoom); }
   };
 };
 $('live').addEventListener('pointermove', (e) => {
   if (e.buttons) return;
   const scene = editing && liveScene(), hit = scene && noteAt(layout($('live'), scene, engine.time(), prefs.zoom), scene, e.offsetX, e.offsetY);
-  $('live').style.cursor = hit ? (hit.end ? 'ew-resize' : 'pointer') : '';
+  $('live').style.cursor = chordUnder(e.offsetX, e.offsetY) ? 'pointer' : hit ? (hit.end ? 'ew-resize' : 'pointer') : '';
 });
 $('live').addEventListener('wheel', (e) => { e.preventDefault(); setZoom(prefs.zoom * (e.deltaY > 0 ? 1.12 : 0.89)); }, { passive: false });
 function setZoom(v) {
@@ -1168,6 +1266,7 @@ $('noteAdd').onclick = addHere;
 $('undo').onclick = () => undo(false);
 $('redo').onclick = () => undo(true);
 $('editState').onclick = sendNotes;
+$('chordNow').onclick = () => openChord(engine.time());
 $('viewMenu').ontoggle = () => showChoices();
 
 function showPaper() { $('paper').classList.toggle('dark', prefs.dark); $('parts').classList.toggle('dark', prefs.dark); theme = null; }
@@ -1207,7 +1306,7 @@ const KEYS = {
   Space: togglePlay, ArrowLeft: () => stepBar(-1), ArrowRight: () => stepBar(1), Home: () => seek(0),
   BracketLeft: () => loopEdge('a'), BracketRight: () => loopEdge('b'), KeyL: () => loop && setLoop(loop, !loopOn),
   KeyM: () => { mix[part].mute = !mix[part].mute; applyMix(); }, KeyS: () => { mix[part].solo = !mix[part].solo; applyMix(); },
-  KeyT: toggleTrainer,
+  KeyT: toggleTrainer, KeyK: () => openChord(engine.time()),
   KeyE: () => (editing ? stopEditing() : startEditing()),
   KeyC: () => setClick(!engine.clickOn), KeyI: () => setCountIn(!engine.countIn), Minus: () => setSpeed(engine.speed - 0.05), Equal: () => setSpeed(engine.speed + 0.05),
 };
@@ -1221,9 +1320,10 @@ addEventListener('keydown', (e) => {
   }
   if (!project || e.altKey || dialog || e.target.closest('input:not([type="range"], [type="checkbox"]), select, textarea')) return;
   if (e.ctrlKey || e.metaKey) {
-    if (!editing || !['KeyZ', 'KeyY'].includes(e.code)) return;
+    const redo = e.code === 'KeyY' || e.shiftKey, next = (redo ? edits.undone : edits.done).at(-1);
+    if (!['KeyZ', 'KeyY'].includes(e.code) || !(editing || next?.part === 'chords')) return;
     e.preventDefault();
-    undo(e.code === 'KeyY' || e.shiftKey);
+    undo(redo);
     return;
   }
   if (e.target.closest('input')) return;
@@ -1245,7 +1345,7 @@ function showText() {
   $('perLine').value = prefs.perLine;
   $('keys').replaceChildren(...[
     [t('k_space'), 'k_play'], ['← →', 'k_bars'], ['Home', 'k_start'], [t('k_ruler'), 'k_rulerDo'], ['[  ]', 'k_loop'], ['L', 'k_loopOn'],
-    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'], ['T', 'k_trainer'], ['E', 'k_edit'], null,
+    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'], ['T', 'k_trainer'], ['K', 'k_chord'], ['E', 'k_edit'], null,
     ['↑ ↓', 'k_pitch'], ['0 – 9', 'k_fret'], ['Shift + ↑ ↓', 'k_string'], ['← →', 'k_move'], ['Shift + ← →', 'k_length'], [',  .', 'k_pick'],
     ['N', 'k_add'], ['Delete', 'k_delete'], ['Ctrl + Z, Y', 'k_undo'],
   ].flatMap((row) => (row ? [h('dt', {}, row[0]), h('dd', {}, t(row[1]))] : [h('dt', { className: 'head' }, t('k_editing'))])));

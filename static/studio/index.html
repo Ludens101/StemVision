@@ -141,7 +141,7 @@
         <button class="key" id="nextBar" data-t-label="nextBar"><svg viewBox="0 0 20 20"><path d="M2 4v12l8-6zM10 4v12l8-6z" /></svg></button>
       </div>
       <div class="clock"><span class="now" id="now">0:00</span><span class="sub"><span id="total"></span><span id="barNow"></span></span></div>
-      <div class="chords" aria-hidden="true"><span class="now" id="chordNow"></span><span class="sub"><span data-t="next"></span> <b id="chordNext"></b></span></div>
+      <div class="chords"><button class="now" id="chordNow" data-t-label="chordEdit"></button><span class="sub"><span data-t="next"></span> <b id="chordNext"></b></span></div>
       <div class="group end">
         <div class="knob"><span class="cap" id="speedCap"></span>
           <div class="seg"><button id="slower" data-t-label="slower">−</button><button id="speed" data-t-label="speedReset">100%</button><button id="faster" data-t-label="faster">+</button><button id="trainer" data-t="trainer"></button></div>
@@ -232,6 +232,20 @@
         <label class="field"><span data-t="trEvery"></span><select id="trEvery"></select></label>
       </div>
       <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="trStart"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="chordDlg">
+    <form method="dialog" id="chordForm">
+      <div class="dlg-head"><h2 id="chordHead"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <div class="two">
+        <label class="field"><span data-t="chordRoot"></span><select id="chordRoot"></select></label>
+        <label class="field"><span data-t="chordType"></span><select id="chordType"></select></label>
+      </div>
+      <div class="row"><span data-t="chordStart"></span><span class="seg"><button type="button" id="chordEarlier" data-t-label="eEarlier">←</button><button type="button" id="chordLater" data-t-label="eLater">→</button></span><output id="chordPlace"></output></div>
+      <label class="check"><input type="checkbox" id="chordHere" /><span id="chordHereText"></span></label>
+      <label class="check"><input type="checkbox" id="chordAll" /><span id="chordAllText"></span></label>
+      <div class="dlg-foot"><button type="button" class="btn" id="chordRemove" data-t="chordRemove"></button><button type="submit" class="btn lit big" data-t="save"></button></div>
     </form>
   </dialog>
 
