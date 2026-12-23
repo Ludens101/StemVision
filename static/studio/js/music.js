@@ -138,10 +138,14 @@ export class Key {
 
 // ---------------------------------------------------------------- notes
 
-/** Joins sustained notes that the transcriber split into fast repeats, and drops faint blips. */
+/**
+ * Joins sustained notes that the transcriber split into fast repeats, and drops faint blips. Notes edited by
+ * hand stay exactly as they are. `src` lists the saved notes behind each result.
+ */
 export function mergeRepeats(notes, beatSec) {
   const out = [], last = new Map();
   for (const n of [...notes].sort((a, b) => a.start - b.start || a.midi - b.midi)) {
+    if (n.edited) { out.push({ ...n, src: [n] }); last.delete(n.midi); continue; }
     const vel = n.velocity || 80, prev = last.get(n.midi);
     if (n.end - n.start < 0.065 && vel < 48) continue;
     const tooFast = prev && n.start - prev.start < Math.min(0.13, beatSec * 0.28);
@@ -149,8 +153,9 @@ export function mergeRepeats(notes, beatSec) {
     if (tooFast || split) {
       prev.end = Math.max(prev.end, n.end);
       prev.velocity = Math.max(prev.velocity || 80, vel);
+      prev.src.push(n);
     } else {
-      const copy = { ...n };
+      const copy = { ...n, src: [n] };
       out.push(copy);
       last.set(n.midi, copy);
     }
@@ -168,6 +173,8 @@ export function quantize(notes, grid, snap) {
     if (same) {
       same.q1 = Math.max(same.q1, q1); same.end = Math.max(same.end, n.end);
       same.velocity = Math.max(same.velocity || 80, n.velocity || 80);
+      same.string ??= n.string;
+      if (n.src) same.src = [...same.src, ...n.src];
       continue;
     }
     const m = { ...n, q0, q1 };
@@ -181,15 +188,19 @@ export function quantize(notes, grid, snap) {
 /**
  * Chooses a string and fret for every note (Viterbi): the cheapest path through the playable shapes,
  * where moving the hand, wide stretches and high frets cost extra. Same model as the old UI.
+ * A note with a `string` chosen by hand stays on it, as long as the tuning has that note there.
  */
+export const MAX_FRET = 21;
 export function fingering(notes, tuning, position) {
-  const open = tuning.open, MAX_FRET = 21;
+  const open = tuning.open;
+  const reaches = (midi, s) => midi >= open[s] && midi - open[s] <= MAX_FRET;
+  const pinned = (n) => n.string != null && reaches(n.midi, n.string);
   const clusters = [];
   for (let i = 0; i < notes.length;) {
     const time = notes[i].start;
     let group = [];
     while (i < notes.length && notes[i].start - time <= 0.045) group.push(notes[i++]);
-    if (group.length > open.length) group = group.sort((a, b) => (b.velocity || 80) - (a.velocity || 80)).slice(0, open.length);
+    if (group.length > open.length) group = group.sort((a, b) => !!b.edited - !!a.edited || (b.velocity || 80) - (a.velocity || 80)).slice(0, open.length);
     clusters.push({ time, notes: group.sort((a, b) => a.midi - b.midi) });
   }
 
@@ -210,30 +221,31 @@ export function fingering(notes, tuning, position) {
     };
   };
   const shapes = (group) => {
-    const found = [];
+    const found = [], byHand = group.some(pinned), limit = byHand ? 2000 : 24;
     const walk = (i, maxString, items) => { // notes go low to high, strings high index to low
-      if (found.length > 24) return;
+      if (found.length > limit) return;
       if (i === group.length) {
         const s = shape([...items]);
-        if (items.length < 2 || s.span <= 5) found.push(s);
+        if (items.length < 2 || s.span <= 5 || byHand) found.push(s);
         return;
       }
       for (let s = maxString; s >= 0; s--) {
-        const f = group[i].midi - open[s];
-        if (f < 0 || f > MAX_FRET) continue;
-        items.push({ note: group[i], s, f });
-        walk(i + 1, s - 1, items);
+        if (!reaches(group[i].midi, s) || (pinned(group[i]) && group[i].string !== s)) continue;
+        if (byHand && items.some((x) => x.s === s)) continue;
+        items.push({ note: group[i], s, f: group[i].midi - open[s] });
+        walk(i + 1, byHand ? maxString : s - 1, items); // by hand, a high note may sit on a low string
         items.pop();
       }
     };
     walk(0, open.length - 1, []);
     if (!found.length) { // not one playable shape: keep the notes that fit somewhere
       const items = [], used = new Set();
-      for (const note of group) {
+      for (const note of [...group].sort((a, b) => pinned(b) - pinned(a))) {
         let best = null;
         open.forEach((o, s) => {
           const f = note.midi - o;
-          if (!used.has(s) && f >= 0 && f <= MAX_FRET && (!best || f < best.f)) best = { note, s, f };
+          if (used.has(s) || !reaches(note.midi, s)) return;
+          if (!best || note.string === s || (f < best.f && note.string !== best.s)) best = { note, s, f };
         });
         if (best) { used.add(best.s); items.push(best); }
       }
@@ -261,7 +273,7 @@ export function fingering(notes, tuning, position) {
   const out = [];
   let cur = steps.length ? steps.at(-1).shapes.reduce((a, b) => (b.total < a.total ? b : a)) : null;
   for (let t = steps.length - 1; t >= 0; t--, cur = cur.from) {
-    for (const { note, s, f } of cur.items) out.push({ ...note, s, f, chord: cur.items.length > 1 ? t : -1 });
+    for (const { note, s, f } of cur.items) out.push({ ...note, s, f, step: t, chord: cur.items.length > 1 ? t : -1 });
   }
   return out.sort((a, b) => a.start - b.start || a.midi - b.midi);
 }

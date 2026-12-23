@@ -184,6 +184,19 @@ export class Engine {
   setClick(on) { this.clickOn = on; this.#send({ type: 'click', on }); }
   async setSink(id) { this.sinkId = id; await this.ctx?.setSinkId?.(id); }
 
+  /** A short plucked note, to hear the pitch of a note being edited. */
+  async pluck(midi) {
+    await this.start();
+    const now = this.ctx.currentTime;
+    this.plucked?.gain.cancelScheduledValues(now).setTargetAtTime(0, now, 0.01);
+    const osc = new OscillatorNode(this.ctx, { type: 'triangle', frequency: 440 * 2 ** ((midi - 69) / 12) });
+    this.plucked = new GainNode(this.ctx, { gain: 0 });
+    this.plucked.gain.setTargetAtTime(0.35, now, 0.004);
+    this.plucked.gain.setTargetAtTime(0, now + 0.05, 0.18);
+    osc.connect(this.plucked).connect(this.master);
+    osc.start(now); osc.stop(now + 1);
+  }
+
   async testTone() {
     await this.start();
     const now = this.ctx.currentTime;

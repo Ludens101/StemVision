@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<meta charset="utf-8" />
+<title>StemVision UI tests</title>
+<pre id="result">running</pre>
+<script type="module">
+// Tests of the studio's music logic. test_frontend.py runs this page in a hidden browser.
+import { History, holdPlaces, joined, moveTo, putNote, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
+import { layout, noteAt } from '/static/studio/js/live.js';
+import { Grid, TUNINGS, detectTuning, fingering, mergeRepeats, quantize } from '/static/studio/js/music.js';
+
+const N = (midi, start, end, more) => ({ midi, start, end, velocity: 90, ...more });
+const same = (got, want) => {
+  const [a, b] = [got, want].map((x) => JSON.stringify(x));
+  if (a !== b) throw new Error(`got ${a}, expected ${b}`);
+};
+const grid = new Grid({ bpm: 120, duration: 20, beats: Array.from({ length: 40 }, (_, i) => i / 2) }, { phase: 0 });
+const std = TUNINGS.guitar.std;
+const tab = (notes) => fingering(quantize(mergeRepeats(notes, 0.5), grid, true), std, 'auto');
+
+const tests = {
+  'a split note is shown as one and edited as one'() {
+    const raw = [N(50, 1, 1.2), N(50, 1.22, 1.4), N(55, 3, 3.4)];
+    const shown = mergeRepeats(raw, 0.5);
+    same(shown.map((n) => [n.midi, n.start, n.end]), [[50, 1, 1.4], [55, 3, 3.4]]);
+    const targets = targetsOf(shown[0], raw[0]);
+    same(targets.length, 2);
+    const { notes, note } = putNote(raw, targets, { ...joined(targets), midi: 52 });
+    same(notes.map((n) => [n.midi, n.start, n.end]), [[52, 1, 1.4], [55, 3, 3.4]]);
+    same([notes[0] === note, raw.length, raw[0].midi], [true, 3, 50]);
+  },
+  'an edited note is never joined, dropped or lost'() {
+    const raw = [N(50, 1, 1.2), N(50, 1.21, 1.26, { edited: true, velocity: 1 }), N(50, 1.27, 1.5)];
+    same(mergeRepeats(raw, 0.5).length, 3);
+    const fused = quantize(mergeRepeats([N(50, 1, 1.4), N(50, 1.01, 1.4, { edited: true })], 0.5), grid, true);
+    same([fused.length, fused[0].src.length], [1, 2]);
+    same(targetsOf(fused[0], fused[0].src[1]).length, 1);
+    same(targetsOf(fused[0], fused[0].src[0]).map((n) => !!n.edited), [false]);
+  },
+  'moving follows the beats and stays inside the song'() {
+    same(shiftNote(N(50, 1.01, 1.4), grid, 1, 20).start, 1.125);
+    same(shiftNote(N(50, 0, 0.4), grid, -1, 20).start, 0);
+    same(moveTo(N(50, 1, 2), 19.5, 20), N(50, 19.5, 20));
+    same(stretchNote(N(50, 1, 1.5), grid, 1, 20).end, 1.625);
+    same(stretchNote(N(50, 1, 1.125), grid, -1, 20).end, 1.125);
+  },
+  'a string chosen by hand is kept'() {
+    for (let s = 2; s < 6; s++) same(tab([N(55, 1, 1.4, { edited: true, string: s })]).map((n) => [n.s, n.f]), [[s, 55 - std.open[s]]]);
+    const chord = tab([N(40, 1, 2), N(50, 1, 2), N(52, 1, 2, { edited: true, string: 4 })]);
+    same(chord.length, 3);
+    same(chord.find((n) => n.midi === 52).s, 4);
+    same(new Set(chord.map((n) => n.s)).size, 3);
+    same(tab([N(40, 1, 2, { edited: true, string: 0 })]).map((n) => n.s), [5]); // that string has no such note
+  },
+  'a high note may be put on a lower string than the rest'() {
+    const got = tab([N(59, 1, 2, { edited: true, string: 5 }), N(45, 1, 2, { edited: true, string: 4 })]);
+    same(got.map((n) => [n.midi, n.s, n.f]), [[45, 4, 0], [59, 5, 19]]);
+  },
+  'two notes sent to one string both stay visible'() {
+    same(tab([N(50, 1, 2, { edited: true, string: 4 }), N(52, 1, 2, { edited: true, string: 4 })]).length, 2);
+  },
+  'an edit leaves the frets of all other notes alone'() {
+    let seed = 7;
+    const random = (n) => (seed = (seed * 16807) % 2147483647) % n;
+    let raw = Array.from({ length: 150 }, (_, i) => N(40 + random(30), i / 8, i / 8 + 0.12));
+    raw = raw.flatMap((n, i) => (i % 5 ? [n] : [n, N(n.midi + 7, n.start, n.end)]));
+    for (let round = 0; round < 60; round++) {
+      const before = tab(raw), n = before[random(before.length)], targets = targetsOf(n, n.src[0]), string = random(6);
+      const next = { ...joined(targets), string, midi: std.open[string] + random(20) };
+      const put = putNote(raw, targets, next);
+      const drop = round % 3 === 0;
+      raw = holdPlaces(drop ? removeNotes(raw, targets) : put.notes, before, drop ? [{ time: n.start }] : [{ time: n.start }, { time: n.start, string }]);
+      const place = (list) => new Map(list.filter((x) => Math.abs(x.start - n.start) > 0.045).map((x) => [`${x.start} ${x.midi}`, x.s]));
+      same([...place(tab(raw))], [...place(before)]);
+      if (!drop) same(tab(raw).find((x) => x.src.includes(put.note)).s, string);
+    }
+  },
+  'a part without notes can be opened'() {
+    same([tab([]).length, detectTuning('guitar', [])], [0, 'std']);
+  },
+  'the note under the mouse is found where it is drawn'() {
+    const canvas = { clientWidth: 1000, clientHeight: 400 };
+    const notes = tab([N(40, 1, 2), N(64, 1, 2), N(50, 3, 3.2)]);
+    const scene = { mode: 'tab', tab: notes, tuning: std, phrases: [] }, v = layout(canvas, scene, 1, 6);
+    for (const n of notes) {
+      same(noteAt(v, scene, v.x(n.start), v.y(n.s)).note === n, true);
+      same(v.rowAt(v.y(n.s)), n.s);
+    }
+    same(noteAt(v, scene, v.x(2) - 3, v.y(5)).end, true);
+    same([noteAt(v, scene, v.x(1), v.y(2)), noteAt(v, scene, v.x(2.6), v.y(5))], [null, null]);
+    const roll = { mode: 'roll', notes: mergeRepeats([N(60, 1, 2), N(61, 1, 2)], 0.5), range: [48, 72], phrases: [] }, r = layout(canvas, roll, 1, 6);
+    for (const n of roll.notes) same(noteAt(r, roll, r.x(1.5), r.y(n.midi) + r.rh / 2).note.midi, n.midi);
+    for (let m = 48; m <= 72; m++) same(r.rowAt(r.y(m) + r.rh / 2), m);
+    same(Math.round(r.timeAt(r.x(3.25)) * 1000), 3250);
+  },
+  'undo and redo restore the exact notes'() {
+    const h = new History(), a = [1], b = [2], c = [3], d = [4];
+    h.add({ part: 'bass', before: a, after: b }); h.add({ part: 'bass', before: b, after: c }, true); h.add({ part: 'guitar', before: a, after: d }, true);
+    same([h.undo().before === a, h.undo().before === a, h.undo()], [true, true, undefined]);
+    same([h.redo().after === c, h.undone.length], [true, 1]);
+    h.add({ part: 'bass', before: c, after: d });
+    same(h.redo(), undefined);
+  },
+  'deleting removes only the chosen notes'() {
+    const raw = [N(50, 1, 2), N(50, 1, 2)];
+    same(removeNotes(raw, [raw[1]])[0] === raw[0], true);
+  },
+};
+
+const failed = [];
+for (const [name, run] of Object.entries(tests)) {
+  try { run(); } catch (err) { failed.push(`${name}: ${err.message}`); }
+}
+document.getElementById('result').textContent = failed.length ? `FAILED\n${failed.join('\n')}` : `OK ${Object.keys(tests).length} tests`;
+</script>

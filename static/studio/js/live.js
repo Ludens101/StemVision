@@ -7,7 +7,44 @@ export const CLEF_FONT = '"Segoe UI Symbol", "Noto Music", "Apple Symbols", "Bra
 const isBlack = (m) => [1, 3, 6, 8, 10].includes(m % 12);
 
 /**
- * scene: { mode, part, notes, tab, tuning, drums, chords, phrases, grid, key, labels, drumNames, range }
+ * Where everything sits on the canvas: x() and y() for drawing, timeAt() and rowAt() to read a position back.
+ * A row is a string (0 on top) in TAB and a MIDI pitch in the piano roll.
+ */
+export function layout(canvas, scene, t, seconds) {
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  const left = scene.mode === 'grid' ? 104 : scene.mode === 'staff' ? 74 : 54;
+  const top = 52, bottom = H - (scene.phrases.length ? 38 : 14);
+  const px = (W - left) / seconds, t0 = t - seconds * NEEDLE;
+  const v = { W, H, left, top, bottom, px, t, t0, t1: t0 + seconds, x: (time) => left + (time - t0) * px, timeAt: (x) => t0 + (x - left) / px };
+  if (scene.mode === 'tab') {
+    const n = scene.tuning.open.length, gap = Math.min(46, (bottom - top - 30) / (n - 1));
+    const y0 = top + (bottom - top - gap * (n - 1)) / 2;
+    Object.assign(v, { rh: gap, y: (s) => y0 + s * gap, rowAt: (y) => Math.max(0, Math.min(n - 1, Math.round((y - y0) / gap))) });
+  } else if (scene.mode === 'roll') {
+    const [lo, hi] = scene.range, rh = (bottom - top) / (hi - lo + 1);
+    Object.assign(v, { rh, y: (m) => bottom - (m - lo + 1) * rh, rowAt: (y) => Math.max(lo, Math.min(hi, lo + Math.floor((bottom - y) / rh))) });
+  }
+  return v;
+}
+
+/** The TAB or piano-roll note under a point: { note, end }, where `end` means its right edge. */
+export function noteAt(v, scene, x, y) {
+  const tab = scene.mode === 'tab', reach = tab ? 13 : 3;
+  let best = null;
+  for (const note of tab ? scene.tab : scene.notes) {
+    const x0 = v.x(note.start), x1 = Math.max(x0 + (tab ? reach : 5), v.x(note.end));
+    if (x < x0 - reach || x > x1 + 3) continue;
+    const away = Math.abs(y - (tab ? v.y(note.s) : v.y(note.midi) + v.rh / 2));
+    if (away > (tab ? v.rh / 2 : Math.max(v.rh / 2, 6))) continue;
+    const far = away * 1000 + Math.abs(x - x0);
+    if (!best || far < best.far) best = { note, far, end: x1 - x0 > 32 && x > x1 - 9 };
+  }
+  return best;
+}
+
+/**
+ * scene: { mode, part, notes, tab, tuning, drums, chords, phrases, grid, key, labels, drumNames, range,
+ *          picked: the selected note, ghost: what it looks like while being dragged }
  * theme: { paper, ink, soft, line, faint, needle, stem, stems }
  */
 export function drawLive(canvas, scene, t, seconds, theme) {
@@ -22,14 +59,14 @@ export function drawLive(canvas, scene, t, seconds, theme) {
   ctx.clearRect(0, 0, W, H);
   ctx.textBaseline = 'middle';
 
-  const left = scene.mode === 'grid' ? 104 : scene.mode === 'staff' ? 74 : 54;
-  const top = 52, bottom = H - (scene.phrases.length ? 38 : 14);
-  const px = (W - left) / seconds;
-  const t0 = t - seconds * NEEDLE, t1 = t0 + seconds;
   const v = {
-    ctx, W, H, left, top, bottom, px, t, t0, t1, theme, scene,
-    x: (time) => left + (time - t0) * px,
-    visible: (list) => list.filter((n) => n.end >= t0 && n.start <= t1),
+    ...layout(canvas, scene, t, seconds), ctx, theme, scene,
+    visible: (list) => list.filter((n) => n.end >= v.t0 && n.start <= v.t1),
+    /** The same, with the note being dragged shown where it would land, and the selected note on top. */
+    editable: (list) => {
+      const { picked, ghost } = scene, out = v.visible(list);
+      return picked ? [...out.filter((n) => n !== picked), ghost || picked] : out;
+    },
     font: (size, weight = 600) => { ctx.font = `${weight} ${size}px ${FONT}`; },
   };
 
@@ -38,7 +75,7 @@ export function drawLive(canvas, scene, t, seconds, theme) {
   drawHeader(v);
   if (scene.phrases.length) drawWords(v);
 
-  const nx = left + (W - left) * NEEDLE;
+  const nx = v.left + (W - v.left) * NEEDLE;
   ctx.fillStyle = theme.needle;
   ctx.fillRect(nx - 1, 26, 2, H - 26);
   ctx.beginPath(); ctx.moveTo(nx - 6, 22); ctx.lineTo(nx + 6, 22); ctx.lineTo(nx, 31); ctx.fill();
@@ -101,9 +138,7 @@ function drawWords(v) {
 }
 
 function drawRoll(v) {
-  const { ctx, left, top, bottom, theme, scene: { notes, range: [lo, hi], key, labels } } = v;
-  const rows = hi - lo + 1, rh = (bottom - top) / rows;
-  const y = (m) => bottom - (m - lo + 1) * rh;
+  const { ctx, left, top, bottom, rh, y, theme, scene: { notes, range: [lo, hi], key, labels, picked, ghost } } = v;
   const active = new Set(v.visible(notes).filter((n) => v.t >= n.start && v.t <= n.end).map((n) => n.midi));
 
   for (let m = lo; m <= hi; m++) {
@@ -112,14 +147,16 @@ function drawRoll(v) {
   }
   scrolling(v, () => {
     barLines(v, top, bottom);
-    for (const n of v.visible(notes)) {
+    for (const n of v.editable(notes)) {
       if (n.midi < lo || n.midi > hi) continue;
       const x = v.x(n.start), w = Math.max(4, (n.end - n.start) * v.px - 1), now = active.has(n.midi) && v.t >= n.start && v.t <= n.end;
       const h = Math.max(4, rh - 1);
-      ctx.globalAlpha = now ? 1 : v.t > n.end ? 0.35 : 0.72;
+      const chosen = picked && n === (ghost || picked);
+      ctx.globalAlpha = now || chosen ? 1 : v.t > n.end ? 0.35 : 0.72;
       ctx.fillStyle = theme.stem;
       ctx.beginPath(); ctx.roundRect(x, y(n.midi) + (rh - h) / 2, w, h, Math.min(3, h / 3)); ctx.fill();
       ctx.globalAlpha = 1;
+      if (chosen) { ctx.strokeStyle = theme.ink; ctx.lineWidth = 2; ctx.stroke(); }
       if (labels && rh >= 11 && w > 24) {
         v.font(Math.min(13, rh - 1)); ctx.fillStyle = theme.paper; ctx.textAlign = 'left';
         ctx.fillText(key.note(n.midi), x + 4, y(n.midi) + rh / 2 + 0.5);
@@ -143,10 +180,8 @@ function drawRoll(v) {
 }
 
 function drawTab(v) {
-  const { ctx, left, theme, scene: { tab, tuning } } = v;
-  const n = tuning.open.length;
-  const gap = Math.min(46, (v.bottom - v.top - 30) / (n - 1));
-  const y0 = v.top + (v.bottom - v.top - gap * (n - 1)) / 2, y = (s) => y0 + s * gap;
+  const { ctx, left, rh: gap, y, theme, scene: { tab, tuning, picked, ghost } } = v;
+  const n = tuning.open.length, chosen = picked && (ghost || picked);
   const size = Math.max(14, Math.min(24, gap * 0.62));
 
   for (let s = 0; s < n; s++) {
@@ -156,10 +191,10 @@ function drawTab(v) {
   }
   scrolling(v, () => {
     barLines(v, y(0), y(n - 1));
-    const list = v.visible(tab);
+    const list = v.editable(tab);
     for (const e of list) {
       const now = v.t >= e.start && v.t <= e.end;
-      ctx.globalAlpha = now ? 0.55 : 0.22; ctx.fillStyle = theme.stem;
+      ctx.globalAlpha = now || e === chosen ? 0.55 : 0.22; ctx.fillStyle = e === chosen ? theme.ink : theme.stem;
       ctx.beginPath(); ctx.roundRect(v.x(e.start), y(e.s) - 4, Math.max(6, (e.end - e.start) * v.px - 3), 8, 4); ctx.fill();
       ctx.globalAlpha = 1;
     }
@@ -167,9 +202,9 @@ function drawTab(v) {
     for (const e of list) {
       const now = v.t >= e.start && v.t <= e.end, x = v.x(e.start);
       const w = ctx.measureText(e.f).width + 8, h = size + 3;
-      ctx.fillStyle = now ? theme.stem : theme.paper;
+      ctx.fillStyle = e === chosen ? theme.ink : now ? theme.stem : theme.paper;
       ctx.beginPath(); ctx.roundRect(x - w / 2, y(e.s) - h / 2, w, h, 4); ctx.fill();
-      ctx.fillStyle = now ? theme.paper : v.t > e.end ? theme.soft : theme.ink;
+      ctx.fillStyle = now || e === chosen ? theme.paper : v.t > e.end ? theme.soft : theme.ink;
       ctx.fillText(e.f, x, y(e.s) + 1.5);
     }
   });

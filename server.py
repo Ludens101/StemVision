@@ -24,7 +24,7 @@ from urllib.parse import quote, urlsplit
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from pipeline import (
     BASE_DIR,
@@ -32,6 +32,7 @@ from pipeline import (
     build_midi,
     format_lrc,
     get_hardware_info,
+    midi_to_name,
     retranscribe_project,
     run_full_pipeline,
     write_json_atomic,
@@ -279,19 +280,20 @@ async def api_analyze(
     return {"job_id": job_id}
 
 
-def _update_project(pdir: Path, changes: Dict) -> Dict:
-    """Merges new analysis results into what is saved now, so edits made meanwhile are kept."""
+def _update_project(pdir: Path, change: Callable[[Dict], Dict]) -> Dict:
+    """Merges change(saved data) into what is saved now, so edits made meanwhile are kept."""
     meta_file = pdir / "analysis.json"
     with PROJECT_LOCK:
         data = json.loads(meta_file.read_text(encoding="utf-8"))
-        data.update(changes)
+        data.update(change(data))
         data["midi_files"] = write_midi_files(pdir, data)
         write_json_atomic(meta_file, data)
     return data
 
 
 @app.post("/api/projects/{project_id}/retranscribe")
-def api_retranscribe(project_id: str, ui_lang: str = "en"):
+def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = True):
+    """Parts whose notes were edited by hand keep them, unless keep_edited is false."""
     pid = _safe_id(project_id)
     pdir = PROJECTS_DIR / pid
     meta_file = pdir / "analysis.json"
@@ -303,11 +305,21 @@ def api_retranscribe(project_id: str, ui_lang: str = "en"):
     if missing:
         raise HTTPException(status_code=409, detail=f"Saved audio is missing: {', '.join(missing)}")
 
+    def _work(progress):
+        fresh = retranscribe_project(pdir, data, progress, ui_lang)
+
+        def _merge(saved: Dict) -> Dict:
+            edited = saved.get("edited_parts", []) if keep_edited else []
+            notes = {**fresh["notes"], **{part: saved["notes"][part] for part in edited}}
+            return {**fresh, "notes": notes, "edited_parts": edited}
+
+        _update_project(pdir, _merge)
+
     job_id = uuid.uuid4().hex[:12]
     _start_job(
         job_id, pid, "retranscribe", data["filename"], ui_lang,
         "Очікує в черзі..." if ui_lang == "uk" else "Waiting in the queue...",
-        lambda progress: _update_project(pdir, retranscribe_project(pdir, data, progress, ui_lang)),
+        _work,
     )
     return {"job_id": job_id}
 
@@ -368,6 +380,54 @@ def api_update_lyrics(project_id: str, payload: LyricsUpdate):
     return {"ok": True}
 
 
+class Note(BaseModel):
+    midi: int = Field(ge=0, le=127)
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(ge=0, allow_inf_nan=False)
+    velocity: int = Field(90, ge=1, le=127)
+    edited: bool = False  # made or changed by hand
+    string: Optional[int] = Field(None, ge=0, le=5)  # TAB line chosen by hand, 0 is the highest string
+
+    @model_validator(mode="after")
+    def _has_length(self):
+        if self.end <= self.start:
+            raise ValueError("A note must end after it starts")
+        return self
+
+
+class NotesUpdate(BaseModel):
+    notes: List[Note] = Field(max_length=50000)
+
+
+@app.post("/api/projects/{project_id}/notes/{part}")
+def api_update_notes(project_id: str, part: str, payload: NotesUpdate):
+    """Replaces the notes of one melodic part with the ones edited in the browser."""
+    pid = _safe_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    if not (pdir / "analysis.json").exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    notes = []
+    for n in sorted(payload.notes, key=lambda n: (n.start, n.midi)):
+        note = {"midi": n.midi, "note": midi_to_name(n.midi), "start": n.start, "end": n.end, "velocity": n.velocity}
+        if n.edited:
+            note["edited"] = True
+        if n.string is not None:
+            note["string"] = n.string
+        notes.append(note)
+
+    def _merge(saved: Dict) -> Dict:
+        if part == "drums" or part not in saved["stems"]:
+            raise HTTPException(status_code=404, detail="This song has no such part")
+        _refuse_if_busy(pid)  # a running transcription would overwrite these notes when it ends
+        return {
+            "notes": {**saved["notes"], part: notes},
+            "edited_parts": sorted({*saved.get("edited_parts", []), part}),
+        }
+
+    data = _update_project(pdir, _merge)
+    return {"midi_files": data["midi_files"], "edited_parts": data["edited_parts"]}
+
+
 @app.post("/api/projects/{project_id}/reanalyze-drums")
 def api_reanalyze_drums(project_id: str):
     pid = _safe_id(project_id)
@@ -378,7 +438,7 @@ def api_reanalyze_drums(project_id: str):
         raise HTTPException(status_code=404, detail="Project or drums stem not found")
     drums_hits, bpm, first_beat, beats = analyze_clean_drums(drums_wav)
     return JSONResponse(_update_project(
-        pdir, {"drums": drums_hits, "bpm": bpm, "first_beat": first_beat, "beats": beats}
+        pdir, lambda _: {"drums": drums_hits, "bpm": bpm, "first_beat": first_beat, "beats": beats}
     ))
 
 

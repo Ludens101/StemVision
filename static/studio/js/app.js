@@ -1,8 +1,9 @@
 /* StemVision studio: wires the page, the audio engine and the notation together. */
+import { History, holdPlaces, joined, moveTo, putNote, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
 import { Engine } from './engine.js';
 import { lang, setLang, songLanguages, t, translatePage } from './i18n.js';
-import { NEEDLE, drawLive } from './live.js';
-import { DRUMS, Grid, Key, PARTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize } from './music.js';
+import { NEEDLE, drawLive, layout, noteAt } from './live.js';
+import { DRUMS, Grid, Key, MAX_FRET, PARTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize } from './music.js';
 import { buildScore } from './score.js';
 
 const $ = (id) => document.getElementById(id);
@@ -40,6 +41,7 @@ const savePrefs = () => localStorage.setItem(PREFS, JSON.stringify(prefs));
 let project = null, parts = [], part = 'vocals';
 let grid, key, phrases = [], cache = {}, theme = null;
 let mix = {}, loop = null, loopOn = false, lastTime = 0;
+let editing = false, picked = null, ghost = null; // `picked` is one of project.notes, `ghost` a note while it is dragged
 let score = null, drawn = {}; // `drawn` remembers what is on screen, so unchanged things are not touched each frame
 
 const engine = new Engine({ onEnded: () => { refreshPlay(); invalidate(); }, onPeaks: (peaks) => { if (engine.playing) showPeaks(peaks); } });
@@ -65,9 +67,11 @@ function toast(text, action, onAction) {
 
 async function openProject(id) {
   let next;
+  await saving; // or this could load the song as it was before the latest edit
   try { next = await api(`/api/projects/${id}`); } catch (err) { toast(t('error', { msg: err.message })); return; }
   engine.pause();
   project = next;
+  editing = false; picked = null; edits.clear();
   history.replaceState(null, '', `#${id}`);
   parts = PART_ORDER.filter((p) => project.stems.includes(p));
   if (!parts.includes(part)) part = parts[0];
@@ -113,7 +117,7 @@ const cached = (name, make) => (cache[name] ??= make());
 const beatSec = () => 60 / (project.bpm > 40 ? project.bpm : 120);
 const notesOf = (p) => cached(`notes ${p}`, () => {
   const raw = project.notes?.[p] || [];
-  return prefs.merge ? mergeRepeats(raw, beatSec()) : raw;
+  return prefs.merge ? mergeRepeats(raw, beatSec()) : raw.map((n) => ({ ...n, src: [n] }));
 });
 const quantOf = (p) => cached(`quant ${p}`, () => (p === 'drums'
   ? DRUMS.flatMap((piece) => (project.drums?.[piece] || []).map((time) => {
@@ -130,6 +134,7 @@ const rangeOf = (p) => cached(`range ${p}`, () => {
   const m = notesOf(p).map((n) => n.midi).sort((a, b) => a - b);
   if (!m.length) return [48, 72];
   let lo = m[Math.floor(m.length * 0.005)] - 1, hi = m[Math.ceil(m.length * 0.995) - 1] + 1;
+  for (const n of notesOf(p)) if (n.edited) { lo = Math.min(lo, n.midi - 1); hi = Math.max(hi, n.midi + 1); }
   while (hi - lo < 16) { lo--; hi++; }
   return [lo, hi];
 });
@@ -137,6 +142,7 @@ const rangeOf = (p) => cached(`range ${p}`, () => {
 // ---------------------------------------------------------------- the sheet
 
 function showPart() {
+  if (!canEdit()) { editing = false; picked = null; }
   const m = mode(), live = LIVE.includes(m), fretted = !!PARTS[part].fretted;
   $('parts').replaceChildren(...parts.map((p) => h('button', {
     role: 'tab', 'aria-selected': String(p === part), tabIndex: p === part ? 0 : -1, data: { part: p }, onclick: () => selectPart(p),
@@ -156,16 +162,13 @@ function showPart() {
     $('positionSel').value = prefs.position[part];
   }
   $('updateBtn').hidden = !grid.approximate;
+  $('editNotesBtn').hidden = part === 'drums' || editing;
   $('editLyricsBtn').hidden = part !== 'vocals';
   $('printBtn').hidden = m !== 'score';
   for (const el of $('viewMenu').querySelectorAll('[data-for]')) {
     el.hidden = !el.dataset.for.split(' ').every((c) => ({ live, score: m === 'score', fretted }[c]));
   }
-  const file = `/api/projects/${project.id}/export`, name = { part: t(part) };
-  $('exports').replaceChildren(
-    h('a', { className: 'btn', href: `${file}/wav/${part}`, download: '' }, t('exWav', name)),
-    project.midi_files?.includes(part) ? h('a', { className: 'btn', href: `${file}/midi/${part}?per_bar=${grid.perBar}&downbeat=${grid.beats.find((b, i) => b >= 0 && i % grid.perBar === 0).toFixed(3)}`, download: '' }, t('exMidi', name)) : null,
-    project.lyrics?.length ? h('a', { className: 'btn', href: `${file}/lrc`, download: '' }, t('exLrc')) : null);
+  showExports();
   for (const lane of $('stems').children) lane.classList.toggle('open', lane.dataset.part === part);
 
   $('live').hidden = !live; $('score').hidden = m !== 'score'; $('list').hidden = m !== 'list'; $('lyrics').hidden = m !== 'lyrics';
@@ -178,11 +181,22 @@ function showPart() {
   if (m === 'score') showScore();
   if (m === 'list') showList();
   $('nothing').textContent = empty;
-  if (live && empty) $('live').hidden = true;
+  if (editing) $('nothing').textContent = '';
+  else if (live && empty) $('live').hidden = true;
+  showEditBar();
   drawn = {};
   invalidate();
 }
-function selectPart(p) { part = p; showPart(); }
+function selectPart(p) { if (p !== part) picked = null; part = p; showPart(); }
+
+function showExports() {
+  const file = `/api/projects/${project.id}/export`, name = { part: t(part) };
+  $('exports').replaceChildren(...[
+    h('a', { className: 'btn', href: `${file}/wav/${part}`, download: '' }, t('exWav', name)),
+    project.midi_files?.includes(part) && h('a', { className: 'btn', href: `${file}/midi/${part}?per_bar=${grid.perBar}&downbeat=${grid.beats.find((b, i) => b >= 0 && i % grid.perBar === 0).toFixed(3)}`, download: '' }, t('exMidi', name)),
+    project.lyrics?.length && h('a', { className: 'btn', href: `${file}/lrc`, download: '' }, t('exLrc')),
+  ].filter(Boolean));
+}
 
 function readTheme() {
   const css = getComputedStyle($('paper')), v = (n) => css.getPropertyValue(`--${n}`).trim();
@@ -233,8 +247,8 @@ function showScore() {
     ...score.elements);
 }
 
+const place = (time) => { const b = Math.max(0, grid.beatAt(time) + 0.02); return `${Math.floor(b / grid.perBar) + 1}.${Math.floor(b % grid.perBar) + 1}`; };
 function showList() {
-  const place = (time) => { const b = Math.max(0, grid.beatAt(time) + 0.02); return `${Math.floor(b / grid.perBar) + 1}.${Math.floor(b % grid.perBar) + 1}`; };
   const fretted = !!PARTS[part].fretted;
   const rows = part === 'drums'
     ? quantOf('drums').slice().sort((a, b) => a.start - b.start).map((n) => [n.start, t(`d_${n.piece}`)])
@@ -429,7 +443,7 @@ function render() {
   const m = mode();
   if (LIVE.includes(m) && !$('live').hidden) {
     if (!theme) readTheme();
-    drawLive($('live'), liveScene(), now, prefs.zoom, { ...theme, stem: theme.stems[part] });
+    drawLive($('live'), { ...liveScene(), picked: shownNote(), ghost }, now, prefs.zoom, { ...theme, stem: theme.stems[part] });
   } else if (m === 'lyrics') followLyrics(now);
   else if (m === 'score' && score?.systems.length) followScore(now);
 
@@ -470,6 +484,233 @@ function followScore(now) {
   score.cursor.style.left = `${clamp((x / score.width) * 100, 0, 100)}%`;
 }
 
+// ---------------------------------------------------------------- note editor
+
+const edits = new History();
+const canEdit = () => part !== 'drums' && ['tab', 'roll'].includes(mode());
+const inTab = () => mode() === 'tab';
+const shownNotes = () => (inTab() ? tabOf(part) : notesOf(part));
+/** The selected note as it is on screen now. */
+const shownNote = () => (editing && picked && shownNotes().find((n) => n.src.includes(picked))) || null;
+const songBusy = () => [...jobs.values()].some((j) => j.projectId === project.id && !j.failed);
+
+function startEditing() {
+  if (!project || part === 'drums') return;
+  if (songBusy()) { toast(t('eBusy')); return; }
+  if (!canEdit()) { prefs.modes[part] = PARTS[part].fretted ? 'tab' : 'roll'; savePrefs(); }
+  editing = true;
+  showPart();
+}
+function stopEditing() { editing = false; picked = null; showPart(); }
+
+function showEditBar() {
+  $('editBar').hidden = !editing;
+  $('page').classList.toggle('editing', editing);
+  if (!editing) return;
+  const n = shownNote(), tab = inTab();
+  const facts = n && { note: key.note(n.midi), bar: place(n.start), string: tab && tuningOf(part).names[n.s], fret: n.f };
+  $('editWhat').textContent = n ? t(tab ? 'ePickedTab' : 'ePicked', facts) : t(tab ? 'eHintTab' : 'eHintRoll');
+  $('editTools').hidden = !n;
+  $('stringTools').hidden = !tab;
+  $('pitchCap').textContent = t(tab ? 'c_fret' : 'ePitch');
+  $('noteAdd').title = t('eAddHint');
+  $('undo').disabled = !edits.done.length; $('redo').disabled = !edits.undone.length;
+  showSaveState();
+}
+
+function useNotes(p, notes, pick) {
+  if (p === 'bass') { (prefs.songs[project.id] ??= {}).phase ??= grid.phase; savePrefs(); } // bar 1 was found from the bass: keep it
+  project.notes = { ...project.notes, [p]: notes };
+  for (const name of Object.keys(cache)) if (name.split(' ')[1] === p) delete cache[name];
+  picked = pick; part = p;
+  saveNotes(p);
+  showPart();
+}
+function commit(notes, pick, join) {
+  if (songBusy()) { toast(t('eBusy')); return; }
+  const before = project.notes[part] || [];
+  edits.add({ part, before, after: notes, pickedBefore: picked, pickedAfter: pick }, join);
+  useNotes(part, notes, pick);
+}
+function undo(redo) {
+  if (songBusy()) return;
+  const step = redo ? edits.redo() : edits.undo();
+  if (step) useNotes(step.part, redo ? step.after : step.before, redo ? step.pickedAfter : step.pickedBefore);
+}
+
+/** Changes the selected note. change(note) returns its new values, or nothing when that is not possible. */
+function changeNote(change, join) {
+  const n = shownNote();
+  if (!n) return;
+  const targets = targetsOf(n, picked), old = joined(targets);
+  if (inTab()) old.string = n.s; // stays on the string it is shown on
+  const next = change(old, n);
+  if (!next || ['midi', 'start', 'end', 'string'].every((k) => next[k] === old[k])) return;
+  if (!inTab() && next.midi !== old.midi) delete next.string;
+  const { notes, note } = putNote(project.notes[part], targets, next);
+  commit(held(notes, { time: n.start }, note), note, join);
+  if (next.midi !== old.midi) hear(next.midi);
+}
+const held = (notes, was, note) => (inTab()
+  ? holdPlaces(notes, tabOf(part), [was, note && { time: prefs.snap ? snapTime(grid, note.start) : note.start, string: note.string }].filter(Boolean)) : notes);
+const hear = (midi) => engine.pluck(midi).catch(() => {});
+const onString = (note, s) => { const f = note.midi - tuningOf(part).open[s]; return f >= 0 && f <= MAX_FRET; };
+const movePitch = (step, join) => changeNote((o) => {
+  const next = { ...o, midi: o.midi + step };
+  return (inTab() ? onString(next, o.string) : next.midi >= 21 && next.midi <= 108) && next;
+}, join);
+const moveString = (step) => changeNote((o) => {
+  for (let s = o.string + step; tuningOf(part).open[s] != null; s += step) if (onString(o, s)) return { ...o, string: s };
+});
+const moveNote = (step, join) => changeNote((o) => shiftNote(o, grid, step, project.duration), join);
+const sizeNote = (step, join) => changeNote((o) => stretchNote(o, grid, step, project.duration), join);
+function deleteNote() {
+  const n = shownNote();
+  if (n) commit(held(removeNotes(project.notes[part], targetsOf(n, picked)), { time: n.start }), null);
+}
+
+let typed = null; // the fret digit typed last, in case a second one follows
+function typeFret(digit) {
+  const two = typed && typed.note === picked && performance.now() - typed.at < 1200 && typed.fret * 10 + digit;
+  const join = !!two && two <= MAX_FRET, fret = join ? two : digit;
+  const before = picked;
+  changeNote((o) => ({ ...o, midi: tuningOf(part).open[o.string] + fret }), join && typed.changed);
+  typed = { note: picked, fret, changed: picked !== before, at: performance.now() };
+}
+
+/** `spot` is { midi } and in TAB also { string }. A note that is already there is selected instead. */
+function addNote(time, spot) {
+  time = clamp(prefs.snap ? snapTime(grid, time) : time, 0, project.duration - 0.05);
+  const row = (n) => (inTab() ? n.s === spot.string : n.midi === spot.midi), list = shownNotes().filter(row);
+  const there = list.find((n) => Math.abs(n.start - time) < 0.04);
+  if (there) { pickNote(there); return; }
+  const next = list.find((n) => n.start > time);
+  const end = Math.min(grid.timeAt(grid.beatAt(time) + 0.5), next?.start ?? Infinity, project.duration);
+  const { notes, note } = putNote(project.notes[part] || [], [], { ...spot, start: time, end });
+  commit(held(notes, null, note), note);
+  hear(note.midi);
+}
+const nearest = (list, time) => list.reduce((a, b) => (a && Math.abs(a.start - time) <= Math.abs(b.start - time) ? a : b), null);
+function addHere() {
+  const time = engine.time(), like = shownNote() || nearest(shownNotes(), time);
+  engine.pause(); refreshPlay();
+  // Next to notes that already sound there: the nearest free string, or the next free pitch up
+  const at = prefs.snap ? snapTime(grid, time) : time, there = shownNotes().filter((n) => Math.abs(n.start - at) < 0.04);
+  if (inTab()) {
+    const { open } = tuningOf(part), from = like?.s ?? 2;
+    const string = open.map((_, s) => s).filter((s) => !there.some((n) => n.s === s)).sort((a, b) => Math.abs(a - from) - Math.abs(b - from))[0];
+    if (string != null) addNote(time, { string, midi: open[string] + (like?.f ?? 0) });
+  } else {
+    let midi = like?.midi ?? Math.round((rangeOf(part)[0] + rangeOf(part)[1]) / 2);
+    while (there.some((n) => n.midi === midi)) midi++;
+    addNote(time, { midi });
+  }
+}
+
+function pickNote(n) {
+  if (!n?.src.includes(picked)) picked = n && (n.src.find((x) => !x.edited) || n.src[0]);
+  if (n) hear(n.midi);
+  showEditBar();
+  invalidate();
+}
+function pickNext(step) {
+  const list = shownNotes(), now = engine.time(), i = list.indexOf(shownNote());
+  const next = i >= 0 ? list[i + step] : step > 0 ? list.find((n) => n.start >= now - 0.01) : list.findLast((n) => n.start < now);
+  if (next) { pickNote(next); seek(next.start); }
+}
+
+/** A press on a note selects it; dragging moves it, or its end. Returns false when no note is there. */
+function dragNote(e, x, y) {
+  const cv = $('live'), at = engine.time(), scene = liveScene(), v = layout(cv, scene, at, prefs.zoom), hit = noteAt(v, scene, x, y);
+  if (!hit) return false;
+  engine.pause(); refreshPlay(); seek(at);
+  pickNote(hit.note);
+  const n = hit.note, old = joined(targetsOf(n, picked)), row0 = v.rowAt(y), tab = inTab();
+  let next = null;
+  const snap = (time) => (prefs.snap ? snapTime(grid, time) : time);
+  cv.onpointermove = (ev) => {
+    const dx = ev.offsetX - x, dy = ev.offsetY - y;
+    if (!next && Math.hypot(dx, dy) < 4) return;
+    next = { ...old, string: tab ? n.s : old.string };
+    if (hit.end) next.end = clamp(snap(old.end + dx / v.px), old.start + 0.05, project.duration);
+    else {
+      if (Math.abs(dx) > 5) Object.assign(next, moveTo(next, snap(old.start + dx / v.px), project.duration));
+      const rows = Math.abs(dy) > Math.min(5, v.rh / 2) ? v.rowAt(ev.offsetY) - row0 : 0;
+      if (!tab) next.midi = clamp(old.midi + rows, ...rangeOf(part));
+      else if (tuningOf(part).open[n.s + rows] != null && onString(old, n.s + rows)) next.string = n.s + rows; // same pitch, other string
+    }
+    ghost = { ...next, s: next.string, f: tab && next.midi - tuningOf(part).open[next.string] };
+    if (tab && prefs.snap) { ghost.start = snapTime(grid, next.start); ghost.end = Math.max(ghost.start + 0.05, snapTime(grid, next.end)); }
+    invalidate();
+  };
+  cv.onpointerup = cv.onpointercancel = (ev) => {
+    cv.onpointermove = cv.onpointerup = cv.onpointercancel = null;
+    ghost = null;
+    if (next && ev.type === 'pointerup') changeNote(() => next);
+    invalidate();
+  };
+  return true;
+}
+
+let pressed = { at: -1e9, x: 0, y: 0 };
+/** A click beside the notes: deselects, and the second one of a double-click adds a note. */
+function clickEmpty(x, y) {
+  const now = performance.now(), twice = now - pressed.at < 450 && Math.hypot(x - pressed.x, y - pressed.y) < 8;
+  pressed = { at: twice ? -1e9 : now, x, y };
+  if (!twice) { pickNote(null); return; }
+  const scene = liveScene(), v = layout($('live'), scene, engine.time(), prefs.zoom), time = v.timeAt(x), row = v.rowAt(y);
+  if (x < v.left) return;
+  if (!inTab()) { addNote(prefs.snap ? grid.timeAt(Math.floor(grid.beatAt(time) * 4) / 4) : time, { midi: row }); return; }
+  addNote(time, { string: row, midi: tuningOf(part).open[row] + (nearest(tabOf(part).filter((n) => n.s === row), time)?.f ?? 0) });
+}
+
+/** Returns true when the key did something in the editor. */
+function editKey(e) {
+  const digit = /^(?:Digit|Numpad)(\d)$/.exec(e.code), step = { ArrowUp: 1, ArrowDown: -1, ArrowRight: 1, ArrowLeft: -1 }[e.code];
+  if (digit && inTab()) { typeFret(Number(digit[1])); return true; }
+  if (e.code === 'Comma' || e.code === 'Period') { pickNext(e.code === 'Period' ? 1 : -1); return true; }
+  if (e.code === 'KeyN') { addHere(); return true; }
+  if (!shownNote()) return false;
+  if (e.code === 'Delete' || e.code === 'Backspace') deleteNote();
+  else if (!step) return false;
+  else if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') (e.shiftKey ? sizeNote : moveNote)(step, e.repeat);
+  else if (e.shiftKey && inTab()) moveString(-step);
+  else movePitch(step, e.repeat);
+  return true;
+}
+
+// Every change is saved right away, one request at a time. Only the newest version of a part is sent.
+const unsaved = new Map(); // "song/part" -> notes
+let saving = null, saveError = '';
+function saveNotes(p) { unsaved.set(`${project.id}/${p}`, project.notes[p]); sendNotes(); }
+function sendNotes() {
+  if (!unsaved.size) return;
+  if (saveError) $('toast').replaceChildren(); // the message about it
+  saveError = '';
+  saving ??= sendAll();
+  showSaveState();
+}
+async function sendAll() {
+  try {
+    while (unsaved.size) {
+      const [name, notes] = unsaved.entries().next().value, [id, p] = name.split('/');
+      const answer = await api(`/api/projects/${id}/notes/${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes }) });
+      if (unsaved.get(name) === notes) unsaved.delete(name);
+      if (project?.id === id) { Object.assign(project, answer); showExports(); }
+    }
+  } catch (err) {
+    saveError = err instanceof TypeError ? t('offline') : err.message;
+    toast(t('eSaveFailed', { msg: saveError }), t('retry'), sendNotes);
+  }
+  saving = null;
+  showSaveState();
+}
+function showSaveState() {
+  $('editState').textContent = saveError ? t('eNotSaved') : saving ? t('eSaving') : edits.done.length || edits.undone.length ? t('eSaved') : '';
+  $('editState').disabled = !saveError;
+}
+addEventListener('beforeunload', (e) => { if (unsaved.size) e.preventDefault(); });
+
 // ---------------------------------------------------------------- library
 
 let songs = [];
@@ -502,6 +743,7 @@ async function deleteSong(id) {
   try {
     await api(`/api/projects/${id}`, { method: 'DELETE' });
     delete prefs.songs[id]; savePrefs();
+    for (const name of unsaved.keys()) if (name.startsWith(`${id}/`)) unsaved.delete(name);
     if (project?.id === id) closeProject();
     await loadSongs();
     toast(t('deleted'));
@@ -643,11 +885,19 @@ $('lyricsForm').onsubmit = async (e) => {
 
 /** Notes, drums and beats once more from the saved stems. Runs as a job, so the song can keep playing. */
 async function retranscribe() {
-  const { id, filename } = project;
   $('viewMenu').open = false;
-  if ([...jobs.values()].some((j) => j.projectId === id && !j.failed)) return;
+  if (songBusy()) return;
+  await saving;
+  if (!project.edited_parts?.length) { startAgain(true); return; }
+  $('againText').textContent = t('againText', { parts: project.edited_parts.map((p) => t(p)).join(', ') });
+  $('againDlg').showModal();
+}
+async function startAgain(keep) {
+  const { id, filename } = project;
+  $('againDlg').close();
+  if (editing) stopEditing();
   try {
-    const { job_id } = await api(`/api/projects/${id}/retranscribe?ui_lang=${lang}`, { method: 'POST' });
+    const { job_id } = await api(`/api/projects/${id}/retranscribe?ui_lang=${lang}&keep_edited=${keep}`, { method: 'POST' });
     trackJob({ job_id, filename, kind: 'retranscribe', project_id: id });
   } catch (err) { toast(t('error', { msg: err.message })); }
 }
@@ -660,6 +910,7 @@ async function updated(id, name) {
       // A bar line moved by hand counted the old beats
       if (String(next.beats) !== String(project.beats) && prefs.songs[id]) { delete prefs.songs[id].phase; savePrefs(); }
       project = next;
+      picked = null; edits.clear();
       refreshSong();
     } catch (err) { toast(t('error', { msg: err.message })); return; }
   }
@@ -710,15 +961,24 @@ $('resetMix').onclick = () => { for (const p of parts) mix[p] = { volume: 1, mut
 
 // Drag the live view sideways to scrub, or use the wheel to zoom
 $('live').onpointerdown = (e) => {
-  const cv = $('live'), x0 = e.clientX, t0 = engine.time();
+  if (e.button) return;
+  const cv = $('live'), x0 = e.clientX, t0 = engine.time(), x = e.offsetX, y = e.offsetY;
   cv.setPointerCapture(e.pointerId);
+  if (editing && dragNote(e, x, y)) return;
   let moved = false;
   cv.onpointermove = (ev) => { if (moved || Math.abs(ev.clientX - x0) > 4) { moved = true; seek(t0 - ((ev.clientX - x0) / cv.clientWidth) * prefs.zoom); } };
   cv.onpointerup = cv.onpointercancel = (ev) => {
     cv.onpointermove = cv.onpointerup = cv.onpointercancel = null;
-    if (!moved && ev.type === 'pointerup') { const box = cv.getBoundingClientRect(); seek(t0 + ((ev.clientX - box.left) / box.width - NEEDLE) * prefs.zoom); }
+    if (moved || ev.type !== 'pointerup') return;
+    if (editing) clickEmpty(x, y);
+    else { const box = cv.getBoundingClientRect(); seek(t0 + ((ev.clientX - box.left) / box.width - NEEDLE) * prefs.zoom); }
   };
 };
+$('live').addEventListener('pointermove', (e) => {
+  if (e.buttons) return;
+  const scene = editing && liveScene(), hit = scene && noteAt(layout($('live'), scene, engine.time(), prefs.zoom), scene, e.offsetX, e.offsetY);
+  $('live').style.cursor = hit ? (hit.end ? 'ew-resize' : 'pointer') : '';
+});
 $('live').addEventListener('wheel', (e) => { e.preventDefault(); setZoom(prefs.zoom * (e.deltaY > 0 ? 1.12 : 0.89)); }, { passive: false });
 function setZoom(v) {
   prefs.zoom = clamp(v, 2, 16); savePrefs();
@@ -739,6 +999,23 @@ $('perBar').onclick = (e) => { const n = Number(e.target.dataset.n); if (n) barS
 $('barLeft').onclick = () => barSetting((s) => { s.phase = (grid.phase + grid.perBar - 1) % grid.perBar; });
 $('barRight').onclick = () => barSetting((s) => { s.phase = (grid.phase + 1) % grid.perBar; });
 $('againBtn').onclick = $('updateBtn').onclick = retranscribe;
+$('againKeep').onclick = () => startAgain(true);
+$('againReplace').onclick = () => startAgain(false);
+$('editNotesBtn').onclick = startEditing;
+$('editDone').onclick = stopEditing;
+$('pitchDown').onclick = () => movePitch(-1);
+$('pitchUp').onclick = () => movePitch(1);
+$('stringUp').onclick = () => moveString(-1);
+$('stringDown').onclick = () => moveString(1);
+$('noteEarlier').onclick = () => moveNote(-1);
+$('noteLater').onclick = () => moveNote(1);
+$('noteShorter').onclick = () => sizeNote(-1);
+$('noteLonger').onclick = () => sizeNote(1);
+$('noteDelete').onclick = deleteNote;
+$('noteAdd').onclick = addHere;
+$('undo').onclick = () => undo(false);
+$('redo').onclick = () => undo(true);
+$('editState').onclick = sendNotes;
 $('viewMenu').ontoggle = () => showChoices();
 
 function showPaper() { $('paper').classList.toggle('dark', prefs.dark); $('parts').classList.toggle('dark', prefs.dark); theme = null; }
@@ -778,13 +1055,27 @@ const KEYS = {
   Space: togglePlay, ArrowLeft: () => stepBar(-1), ArrowRight: () => stepBar(1), Home: () => seek(0),
   BracketLeft: () => loopEdge('a'), BracketRight: () => loopEdge('b'), KeyL: () => loop && setLoop(loop, !loopOn),
   KeyM: () => { mix[part].mute = !mix[part].mute; applyMix(); }, KeyS: () => { mix[part].solo = !mix[part].solo; applyMix(); },
+  KeyE: () => (editing ? stopEditing() : startEditing()),
   KeyC: () => setClick(!engine.clickOn), KeyI: () => setCountIn(!engine.countIn), Minus: () => setSpeed(engine.speed - 0.05), Equal: () => setSpeed(engine.speed + 0.05),
 };
 addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { for (const m of document.querySelectorAll('.menu[open]')) { m.open = false; m.querySelector('summary').focus(); } return; }
-  if (!project || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
-  if (e.target.closest('input, select, textarea')) return;
+  const dialog = document.querySelector('dialog[open]');
+  if (e.key === 'Escape') {
+    const menus = document.querySelectorAll('.menu[open]');
+    for (const m of menus) { m.open = false; m.querySelector('summary').focus(); }
+    if (editing && !menus.length && !dialog) { if (shownNote()) pickNote(null); else stopEditing(); }
+    return;
+  }
+  if (!project || e.altKey || dialog || e.target.closest('input:not([type="range"], [type="checkbox"]), select, textarea')) return;
+  if (e.ctrlKey || e.metaKey) {
+    if (!editing || !['KeyZ', 'KeyY'].includes(e.code)) return;
+    e.preventDefault();
+    undo(e.code === 'KeyY' || e.shiftKey);
+    return;
+  }
+  if (e.target.closest('input')) return;
   if (e.code === 'Space' && e.target.closest('button, summary, a') && e.target.matches(':focus-visible')) return; // let Space press it
+  if (editing && editKey(e)) { e.preventDefault(); return; }
   const digit = /^Digit([1-6])$/.exec(e.code), action = digit ? parts[digit[1] - 1] && (() => selectPart(parts[digit[1] - 1])) : KEYS[e.code];
   if (!action) return;
   e.preventDefault();
@@ -801,8 +1092,10 @@ function showText() {
   $('perLine').value = prefs.perLine;
   $('keys').replaceChildren(...[
     [t('k_space'), 'k_play'], ['← →', 'k_bars'], ['Home', 'k_start'], [t('k_ruler'), 'k_rulerDo'], ['[  ]', 'k_loop'], ['L', 'k_loopOn'],
-    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'],
-  ].flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, t(v))]));
+    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'], ['E', 'k_edit'], null,
+    ['↑ ↓', 'k_pitch'], ['0 – 9', 'k_fret'], ['Shift + ↑ ↓', 'k_string'], ['← →', 'k_move'], ['Shift + ← →', 'k_length'], [',  .', 'k_pick'],
+    ['N', 'k_add'], ['Delete', 'k_delete'], ['Ctrl + Z, Y', 'k_undo'],
+  ].flatMap((row) => (row ? [h('dt', {}, row[0]), h('dd', {}, t(row[1]))] : [h('dt', { className: 'head' }, t('k_editing'))])));
   chooseFile(file);
   setZoom(prefs.zoom);
   refreshPlay();

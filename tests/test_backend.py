@@ -141,9 +141,59 @@ class Projects(unittest.TestCase):
         data = json.loads(meta.read_text(encoding="utf-8"))
         meta.write_text(json.dumps({**data, "stems": ["bass"], "notes": {"bass": []}, "lyrics": [line]}), encoding="utf-8")
         note = {"midi": 30, "start": 0.5, "end": 1.0, "velocity": 90}
-        saved = server._update_project(self.dir / "aaaa", {"notes": {"bass": [note]}, "bpm": 100})
+        saved = server._update_project(self.dir / "aaaa", lambda _: {"notes": {"bass": [note]}, "bpm": 100})
         self.assertEqual((saved["lyrics"], saved["midi_files"]), ([line], ["bass"]))
         self.assertTrue((self.dir / "aaaa" / "midi" / "bass.mid").exists())
+
+    def melodic_song(self):
+        meta = self.dir / "aaaa" / "analysis.json"
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        old = [{"midi": 30, "note": "F#1", "start": 0.5, "end": 1.0, "velocity": 90}]
+        data |= {"stems": ["guitar", "bass", "drums"], "notes": {"guitar": old, "bass": old}, "bpm": 100, "duration": 9}
+        meta.write_text(json.dumps(data), encoding="utf-8")
+        return meta, old
+
+    def test_edited_notes_are_saved_for_one_part(self):
+        meta, old = self.melodic_song()
+        late = server.Note(midi=42, start=2, end=2.5, edited=True, string=3)
+        answer = server.api_update_notes("aaaa", "bass", server.NotesUpdate(notes=[late, server.Note(midi=30, start=0.5, end=1)]))
+        saved = json.loads(meta.read_text(encoding="utf-8"))
+        self.assertEqual(saved["notes"]["guitar"], old)
+        self.assertEqual(saved["notes"]["bass"], old + [
+            {"midi": 42, "note": "F#2", "start": 2.0, "end": 2.5, "velocity": 90, "edited": True, "string": 3}])
+        self.assertEqual(answer, {"midi_files": ["bass", "guitar"], "edited_parts": ["bass"]})
+        midi = pretty_midi.PrettyMIDI(str(self.dir / "aaaa" / "midi" / "bass.mid"))
+        self.assertEqual([n.pitch for n in midi.instruments[0].notes], [30, 42])
+
+    def test_bad_note_edits_change_nothing(self):
+        meta, _ = self.melodic_song()
+        before = meta.read_text(encoding="utf-8")
+        with self.assertRaises(ValueError):
+            server.Note(midi=42, start=2, end=2)
+        for part, job, code in (("drums", {}, 404), ("piano", {}, 404), ("bass", {"x": {"project_id": "aaaa", "status": "running"}}, 409)):
+            with mock.patch.dict(server.JOBS, job), self.assertRaises(HTTPException) as e:
+                server.api_update_notes("aaaa", part, server.NotesUpdate(notes=[]))
+            self.assertEqual(e.exception.status_code, code)
+        self.assertEqual(meta.read_text(encoding="utf-8"), before)
+
+    def test_transcribing_again_keeps_edited_parts_unless_told_not_to(self):
+        meta, _ = self.melodic_song()
+        (self.dir / "aaaa" / "stems").mkdir()
+        for stem in ("guitar", "bass", "drums"):
+            (self.dir / "aaaa" / "stems" / f"{stem}.wav").touch()
+        mine = server.Note(midi=42, start=2, end=2.5, edited=True)
+        server.api_update_notes("aaaa", "bass", server.NotesUpdate(notes=[mine]))
+        new = [{"midi": 50, "start": 3.0, "end": 4.0, "velocity": 90}]
+        fresh = {"notes": {"guitar": new, "bass": new}, "drums": {}, "bpm": 90, "first_beat": 0, "beats": []}
+        for keep, bass, edited in ((True, 42, ["bass"]), (False, 50, [])):
+            done = threading.Event()
+            with mock.patch.dict(server.JOBS, clear=True), mock.patch.object(server, "retranscribe_project", return_value=fresh):
+                server.api_retranscribe("aaaa", "en", keep)
+                server.JOB_QUEUE.submit(done.set)
+                self.assertTrue(done.wait(5))
+            saved = json.loads(meta.read_text(encoding="utf-8"))
+            self.assertEqual([saved["notes"][p][0]["midi"] for p in ("guitar", "bass")], [50, bass])
+            self.assertEqual((saved["edited_parts"], saved["bpm"]), (edited, 90))
 
     def test_download_name_is_safe(self):
         self.assertEqual(server._download_name("aaaa", "bass.wav"), "Пісня_ 1 - bass.wav")

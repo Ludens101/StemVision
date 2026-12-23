@@ -62,6 +62,7 @@
           </div>
           <button class="link" id="updateBtn" data-t="outdated"></button>
           <span class="spacer"></span>
+          <button class="btn" id="editNotesBtn" data-t="editNotes"></button>
           <button class="btn" id="editLyricsBtn" data-t="editLyrics"></button>
           <button class="btn" id="printBtn" data-t="print"></button>
           <details class="menu" id="exportMenu">
@@ -90,6 +91,22 @@
               <p class="hint" data-t="againHint"></p>
             </div>
           </details>
+        </div>
+        <div class="tools editbar" id="editBar" role="group" data-t-label="editNotes" hidden>
+          <span id="editWhat" role="status"></span>
+          <div class="row" id="editTools">
+            <span class="inline"><span id="pitchCap"></span><span class="seg"><button id="pitchDown" data-t-label="eLower">−</button><button id="pitchUp" data-t-label="eHigher">+</button></span></span>
+            <span class="inline" id="stringTools"><span data-t="c_string"></span><span class="seg"><button id="stringUp" data-t-label="eStringUp">↑</button><button id="stringDown" data-t-label="eStringDown">↓</button></span></span>
+            <span class="inline"><span data-t="c_time"></span><span class="seg"><button id="noteEarlier" data-t-label="eEarlier">←</button><button id="noteLater" data-t-label="eLater">→</button></span></span>
+            <span class="inline"><span data-t="c_length"></span><span class="seg"><button id="noteShorter" data-t-label="eShorter">−</button><button id="noteLonger" data-t-label="eLonger">+</button></span></span>
+            <button class="btn" id="noteDelete" data-t="eDelete"></button>
+          </div>
+          <span class="spacer"></span>
+          <button class="link" id="editState"></button>
+          <button class="btn" id="noteAdd" data-t="eAdd"></button>
+          <button class="btn" id="undo" data-t-label="undo">↶</button>
+          <button class="btn" id="redo" data-t-label="redo">↷</button>
+          <button class="btn strong" id="editDone" data-t="done"></button>
         </div>
         <div class="page" id="page" role="tabpanel" tabindex="-1">
           <canvas id="live"></canvas>
@@ -175,6 +192,12 @@
       <p class="error" id="lyricsError" role="alert"></p>
       <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="saveLyrics"></button></div>
     </form>
+  </dialog>
+
+  <dialog id="againDlg">
+    <div class="dlg-head"><h2 data-t="again"></h2><button class="btn" data-close data-t="cancel"></button></div>
+    <p id="againText"></p>
+    <div class="dlg-foot"><button class="btn danger" id="againReplace" data-t="againReplace"></button><button class="btn lit" id="againKeep" data-t="againKeep"></button></div>
   </dialog>
 
   <dialog id="helpDlg">

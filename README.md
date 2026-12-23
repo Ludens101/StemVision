@@ -13,7 +13,8 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **One sheet per part**: scrolling TAB, staff, piano roll or drum hits, big follow-along lyrics, a full written score to print, or a note list.
 - **Practice tools**: 30–150% speed **without changing the pitch**, gapless loops (drag across the bar numbers), a metronome that follows the song's real beats, a one-bar count-in before playing and before each loop, mute/solo/volume per part.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
-- **Transcribe again**: rewrites the notes, drums and beats of a saved song from its separated audio in seconds, without touching the lyrics. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
+- **Transcribe again**: rewrites the notes, drums and beats of a saved song from its separated audio in seconds, without touching the lyrics. Parts you edited by hand can keep their notes. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
+- **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits cannot be edited yet.
 - **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
 
 The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also under *More*).
@@ -125,9 +126,9 @@ StemVision/
 │   ├── studio/          # Current UI, plain HTML/CSS/JS modules, no build step
 │   │   ├── index.html, studio.css
 │   │   └── js/          # app (page logic), engine + worklet (audio), music (beats, spelling, fingering),
-│   │                    # live (scrolling view), score (written score), i18n (EN/UA texts)
+│   │                    # edit (changing notes), live (scrolling view), score (written score), i18n (EN/UA texts)
 │   └── index_old.html   # Old UI, unchanged, served at /old
-├── tests/               # python -m unittest discover tests
+├── tests/               # python -m unittest discover tests (UI tests need Edge or Chrome)
 ├── requirements.txt     # Python dependencies
 ├── setup.bat            # Windows automated environment installer
 ├── start.bat            # Windows server launcher

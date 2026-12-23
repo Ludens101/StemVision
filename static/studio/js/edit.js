@@ -1,0 +1,84 @@
+/* Changing notes by hand, without any drawing. Lists of notes are never changed in place, so undo can keep old ones. */
+
+const round = (t) => Math.round(t * 1000) / 1000;
+const byTime = (a, b) => a.start - b.start || a.midi - b.midi;
+
+/**
+ * The saved notes to change when `shown`, a note on screen, is edited. One note on screen can stand for several
+ * saved ones (see mergeRepeats). A note edited before is always changed alone, also where it lands on another.
+ */
+export function targetsOf(shown, picked) {
+  return picked?.edited ? [picked] : shown.src.filter((n) => !n.edited);
+}
+
+/** The one note that several saved ones make together. */
+export function joined(targets) {
+  return {
+    ...targets[0], edited: true,
+    start: Math.min(...targets.map((n) => n.start)), end: Math.max(...targets.map((n) => n.end)),
+    velocity: Math.max(...targets.map((n) => n.velocity || 80)),
+  };
+}
+
+export function removeNotes(notes, targets) {
+  return notes.filter((n) => !targets.includes(n));
+}
+
+/** Puts one changed note in place of `targets` (none of them to add a note). Returns { notes, note }. */
+export function putNote(notes, targets, { midi, start, end, velocity = 90, string }) {
+  const note = { midi, start: round(start), end: round(Math.max(start + 0.05, end)), velocity, edited: true };
+  if (string != null) note.string = string;
+  return { notes: [...removeNotes(notes, targets), note].sort(byTime), note };
+}
+
+/**
+ * Keeps the TAB as it is around an edit: without this, one changed note could move all others to new frets.
+ * `spots` are the places that change, { time, string }: the notes played there and in the steps just before and
+ * after get the string they have in `tab`. The fingering of everything further away depends only on those, so it
+ * stays too. A note on the very string that the edited one takes is left free to move.
+ */
+export function holdPlaces(notes, tab, spots) {
+  const strings = new Map();
+  for (const { time, string } of spots) {
+    const before = tab.findLast((n) => n.start < time - 0.045)?.step, after = tab.find((n) => n.start > time + 0.045)?.step;
+    for (const n of tab) {
+      const here = Math.abs(n.start - time) <= 0.045;
+      if (n.step !== before && n.step !== after && !here) continue;
+      for (const raw of n.src) strings.set(raw, here && n.s === string ? undefined : n.s);
+    }
+  }
+  return notes.map((n) => (strings.has(n) && n.string !== strings.get(n) ? { ...n, string: strings.get(n) } : n));
+}
+
+const sixteenth = (grid, time) => Math.round(grid.beatAt(time) * 4);
+export const snapTime = (grid, time) => Math.max(0, grid.timeAt(sixteenth(grid, time) / 4));
+
+/** Moves a note `steps` sixteenths along the song's own beats, or keeps it where it would leave the song. */
+export function shiftNote(note, grid, steps, duration) {
+  const start = grid.timeAt((sixteenth(grid, note.start) + steps) / 4);
+  if (start < -0.001 || start > duration - 0.05) return note;
+  return moveTo(note, start, duration);
+}
+export function moveTo(note, start, duration) {
+  start = Math.max(0, Math.min(duration - 0.05, start));
+  return { ...note, start, end: Math.min(duration, start + note.end - note.start) };
+}
+export function stretchNote(note, grid, steps, duration) {
+  const q = Math.max(sixteenth(grid, note.start) + 1, sixteenth(grid, note.end) + steps);
+  return { ...note, end: Math.min(duration, grid.timeAt(q / 4)) };
+}
+
+/** Undo and redo. A step is { part, before, after, pickedBefore, pickedAfter }. */
+export class History {
+  constructor() { this.clear(); }
+  clear() { this.done = []; this.undone = []; }
+  /** With `join`, this step and the one before are undone together, as for a held key or a two-digit fret. */
+  add(step, join) {
+    const last = this.done.at(-1);
+    if (join && last?.part === step.part && last.after === step.before) Object.assign(last, { after: step.after, pickedAfter: step.pickedAfter });
+    else this.done.push(step);
+    this.undone = [];
+  }
+  undo() { const s = this.done.pop(); if (s) this.undone.push(s); return s; }
+  redo() { const s = this.undone.pop(); if (s) this.done.push(s); return s; }
+}

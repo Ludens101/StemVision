@@ -122,6 +122,18 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 }
 .tools > .btn:hover, .tools > .menu > .btn:hover, .tools > .seg button:hover { background: var(--faint); }
 .tools > .seg button[aria-pressed="true"] { background: var(--ink); color: var(--page); border-color: var(--ink); }
+.editbar { border-top: 1px solid var(--line); }
+.editbar .btn, .editbar .seg button { background: var(--page); border-color: var(--line); color: var(--ink); }
+.editbar .btn:hover:enabled, .editbar .seg button:hover { background: var(--faint); }
+.editbar .btn.strong, .editbar .btn.strong:hover { background: var(--ink); border-color: var(--ink); color: var(--page); }
+.editbar .seg button { min-width: 34px; }
+.page:focus-visible { outline: none; }
+#againText { margin: 14px 0 18px; }
+#editWhat { min-width: 21ch; }
+#editTools { flex-wrap: wrap; gap: 8px 12px; }
+#undo, #redo { font-size: 18px; padding: 0 10px; }
+#editState:disabled { text-decoration: none; cursor: default; }
+.page.editing canvas { cursor: default; touch-action: none; }
 .tools > .row select { background: var(--page); border-color: var(--line); }
 .page { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 .page.scrolls { overflow-y: auto; }
@@ -231,7 +243,7 @@ dialog::backdrop { background: #12181cb8; }
 dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 dialog h2 { font-size: 22px; }
 .dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.dlg-foot { display: flex; justify-content: flex-end; }
+.dlg-foot { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 fieldset { border: 0; padding: 0; margin: 0; }
 legend { padding: 0 0 4px; font-size: 13px; }
 .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
@@ -244,6 +256,7 @@ legend { padding: 0 0 4px; font-size: 13px; }
 .error { color: #ffc2b8; } .error:empty { display: none; }
 #keys { display: grid; grid-template-columns: max-content 1fr; gap: 8px 20px; margin: 16px 0 0; }
 #keys dt { font-family: var(--face); color: var(--lamp); } #keys dd { margin: 0; }
+#keys .head { grid-column: 1 / -1; color: inherit; font-weight: 600; margin-top: 8px; }
 
 .drawer { margin: 0; height: 100dvh; max-height: none; width: min(460px, 100vw); border-width: 0 1px 0 0; border-radius: 0; }
 .drawer[open] { display: flex; flex-direction: column; gap: 14px; }
