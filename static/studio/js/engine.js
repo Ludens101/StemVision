@@ -32,13 +32,14 @@ async function decodeSamples(buf) {
 }
 
 export class Engine {
-  constructor({ onEnded, onPeaks }) {
-    Object.assign(this, { onEnded, onPeaks });
+  constructor({ onEnded, onPeaks, onSpeed }) {
+    Object.assign(this, { onEnded, onPeaks, onSpeed });
     this.ctx = null; this.node = null;
     this.ready = false; this.playing = false;
     this.speed = 1; this.volume = 1; this.sinkId = '';
     this.gains = {}; this.loop = null; this.beats = []; this.perBar = 4; this.clickOn = false;
     this.countIn = false; this.counted = null; // clicks heard so far of a running count-in, else null
+    this.trainer = null; this.passes = 0; // speed trainer { to, step, every }, and loop passes played with it
     this.duration = 0;
     this.base = { pos: 0, at: 0 }; this.epoch = 0;
     this.pending = null; this.abort = null;
@@ -86,7 +87,16 @@ export class Engine {
   }
 
   #send(msg, transfer = []) { this.node?.port.postMessage(msg, transfer); }
-  #sendLoop() { this.#send({ type: 'region', value: this.loop && { a: this.loop.a * RATE, b: this.loop.b * RATE, count: this.#countTo(this.loop.a) } }); }
+  /** Tells the player the loop, and ahead of time how its next pass goes: how fast, and the count-in for that. */
+  #sendLoop() {
+    const speed = this.#nextSpeed();
+    this.#send({ type: 'region', value: this.loop && { a: this.loop.a * RATE, b: this.loop.b * RATE, speed, count: this.#countTo(this.loop.a, speed) } });
+  }
+  #nextSpeed() {
+    const { trainer: tr, speed } = this;
+    if (!tr || speed >= tr.to || (this.passes + 1) % tr.every) return speed;
+    return Math.min(tr.to, Math.round((speed + tr.step) * 100) / 100);
+  }
   #sendGrid() { this.#send({ type: 'grid', beats: this.beats.map((b) => ({ pos: b.time * RATE, accent: b.accent })) }); }
   #sendSeek(t) { this.#send({ type: 'seek', pos: t * RATE, epoch: ++this.epoch }); }
 
@@ -94,13 +104,13 @@ export class Engine {
    * One bar of clicks leading to `time`, at the current speed. They sit on the song's own beats, so starting
    * in the middle of a bar still counts the right beats.
    */
-  #countTo(time) {
+  #countTo(time, speed = this.speed) {
     const b = this.beats;
     if (!this.countIn || b.length < 2) return null;
     let i = b.findLastIndex((x) => x.time <= time);
     i = Math.max(0, Math.min(b.length - 2, i));
     const beat = b[i + 1].time - b[i].time, x = i + (time - b[i].time) / beat;
-    const step = (beat / this.speed) * RATE, first = Math.ceil(x - this.perBar - 0.03);
+    const step = (beat / speed) * RATE, first = Math.ceil(x - this.perBar - 0.03);
     const clicks = [];
     for (let n = first; n < x - 0.03; n++) clicks.push({ at: Math.max(0, Math.round((n - first) * step)), accent: n % this.perBar === 0 });
     return { clicks, total: Math.round((x - first) * step) };
@@ -123,6 +133,12 @@ export class Engine {
       this.node.connect(this.master).connect(this.ctx.destination);
       this.node.port.onmessage = ({ data }) => {
         if (data.ended) { this.playing = false; this.counted = null; this.base = { pos: 0, at: 0 }; this.onEnded(); return; }
+        if (data.looped) {
+          this.passes++;
+          if (data.speed !== this.speed) { this.speed = data.speed; this.onSpeed(); }
+          this.#sendLoop();
+          return;
+        }
         if (data.epoch !== this.epoch) return; // sent before the latest seek
         this.base = { pos: data.pos / RATE, at: data.at };
         if (this.playing) this.counted = data.counted;
@@ -178,7 +194,9 @@ export class Engine {
   }
   setGain(name, value) { this.gains[name] = value; this.#send({ type: 'gain', name, value }); }
   setVolume(v) { this.volume = v; this.master?.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015); }
-  setLoop(loop) { this.loop = loop; this.#sendLoop(); }
+  setLoop(loop) { this.loop = loop; this.passes = 0; this.#sendLoop(); }
+  /** Plays the loop a `step` faster after `every` passes, until the speed `to`. */
+  setTrainer(trainer) { this.trainer = trainer; this.passes = 0; this.#sendLoop(); }
   setBeats(beats, perBar) { this.beats = beats; this.perBar = perBar; this.#sendGrid(); this.#sendLoop(); }
   setCountIn(on) { this.countIn = on; this.#sendLoop(); }
   setClick(on) { this.clickOn = on; this.#send({ type: 'click', on }); }

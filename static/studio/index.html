@@ -124,6 +124,10 @@
           <div class="strip"><button class="link" id="resetMix" data-t="resetMix"></button></div>
           <div class="wave" id="ruler"></div>
         </div>
+        <div class="lane ruler">
+          <div class="strip"><button class="link" id="sectionAdd" data-t="sectionAdd"></button><button class="link" id="sectionEdit" data-t="sectionEdit"></button></div>
+          <div class="wave" id="sections"></div>
+        </div>
         <div id="stems"></div>
         <div class="overlay" id="overlay"><div class="loop" id="loopArea" hidden></div><div class="played" id="played"></div></div>
       </div>
@@ -139,8 +143,8 @@
       <div class="clock"><span class="now" id="now">0:00</span><span class="sub"><span id="total"></span><span id="barNow"></span></span></div>
       <div class="chords" aria-hidden="true"><span class="now" id="chordNow"></span><span class="sub"><span data-t="next"></span> <b id="chordNext"></b></span></div>
       <div class="group end">
-        <div class="knob"><span class="cap" data-t="speed"></span>
-          <div class="seg"><button id="slower" data-t-label="slower">−</button><button id="speed" data-t-label="speedReset">100%</button><button id="faster" data-t-label="faster">+</button></div>
+        <div class="knob"><span class="cap" id="speedCap"></span>
+          <div class="seg"><button id="slower" data-t-label="slower">−</button><button id="speed" data-t-label="speedReset">100%</button><button id="faster" data-t-label="faster">+</button><button id="trainer" data-t="trainer"></button></div>
         </div>
         <div class="knob"><span class="cap" id="loopCap"></span>
           <div class="seg"><button id="loopA" data-t-label="loopStart">A</button><button id="loopB" data-t-label="loopEnd">B</button><button id="loopOn" data-t="loop"></button><button id="loopClear" data-t-label="loopClear">×</button></div>
@@ -191,6 +195,43 @@
       <textarea id="lyricsText" spellcheck="false" rows="16"></textarea>
       <p class="error" id="lyricsError" role="alert"></p>
       <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="saveLyrics"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="nameDlg">
+    <form method="dialog" id="nameForm">
+      <div class="dlg-head"><h2 data-t="rename"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <label class="field"><span data-t="title"></span><input type="text" id="titleIn" maxlength="200" autofocus /></label>
+      <label class="field"><span data-t="artist"></span><input type="text" id="artistIn" maxlength="200" /></label>
+      <p class="hint" id="nameHint"></p>
+      <p class="error" id="nameError" role="alert"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="sectionsDlg">
+    <form method="dialog" id="sectionsForm">
+      <div class="dlg-head"><h2 data-t="sections"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <p class="hint" data-t="sectionsHint"></p>
+      <div id="sectionRows"></div>
+      <div><button type="button" class="btn" id="sectionMore" data-t="sectionAdd"></button></div>
+      <datalist id="sectionNames"></datalist>
+      <p class="error" id="sectionsError" role="alert"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="trainerDlg">
+    <form method="dialog" id="trainerForm">
+      <div class="dlg-head"><h2 data-t="trainerTitle"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <p class="hint" id="trainerHint"></p>
+      <div class="two">
+        <label class="field"><span data-t="trFrom"></span><select id="trFrom"></select></label>
+        <label class="field"><span data-t="trTo"></span><select id="trTo"></select></label>
+        <label class="field"><span data-t="trStep"></span><select id="trStep"></select></label>
+        <label class="field"><span data-t="trEvery"></span><select id="trEvery"></select></label>
+      </div>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="trStart"></button></div>
     </form>
   </dialog>
 

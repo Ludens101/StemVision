@@ -61,7 +61,7 @@ button { cursor: pointer; }
 .seg button:last-child { border-radius: 0 4px 4px 0; }
 .seg button:only-child { border-radius: 4px; }
 .seg button[aria-pressed="true"] { background: var(--lamp); color: var(--lamp-ink); }
-select, input[type="search"], textarea {
+select, input[type="search"], input[type="text"], input[type="number"], textarea {
   background: var(--deep); border: 1px solid var(--edge); border-radius: 4px; min-height: 32px; padding: 4px 8px; max-width: 100%;
 }
 input[type="range"] { accent-color: var(--lamp); margin: 0; }
@@ -208,6 +208,11 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .meter div { width: 100%; height: 100%; background: linear-gradient(to top, var(--stem) 75%, var(--needle)); transform: scaleY(0); transform-origin: bottom; }
 .wave { flex: 1; min-width: 0; position: relative; cursor: pointer; }
 .wave canvas { width: 100%; height: 100%; display: block; }
+#sections button { position: absolute; top: 2px; bottom: 2px; padding: 0 6px; border: 0; border-left: 2px solid var(--dim); border-radius: 0 3px 3px 0; background: var(--panel); color: var(--text); font: 12px/1 var(--face); text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#sections button:hover { background: #60717d; }
+#sections button.now { background: var(--panel-hi); border-left-color: var(--lamp); color: var(--lamp); }
+#sectionRows { display: grid; gap: 8px; }
+.section-row { display: grid; grid-template-columns: auto 76px minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 #ruler { cursor: col-resize; overflow: hidden; touch-action: none; }
 #ruler span { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--edge); padding: 4px 0 0 4px; font: 11px/1 var(--face); color: var(--dim); pointer-events: none; }
 .overlay { position: absolute; left: var(--strip); right: 0; top: 0; bottom: 0; pointer-events: none; overflow: hidden; }
@@ -294,6 +299,8 @@ legend { padding: 0 0 4px; font-size: 13px; }
   .mixer { max-height: none; }
   .lane:not(.ruler) { height: 62px; }
   .strip { flex-wrap: wrap; align-content: center; gap: 3px 6px; padding: 0 8px; }
+  .ruler .strip { flex-wrap: nowrap; } .ruler .link { white-space: nowrap; }
+  .strip:has(#sectionEdit:not([hidden])) #sectionAdd { display: none; } /* no room for both; the editor can add too */
   .strip .name i, .strip .meter { display: none; }
   .strip input[type="range"] { width: 48px; }
   .strip .name { flex-basis: 100%; }

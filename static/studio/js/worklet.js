@@ -79,7 +79,7 @@ class StemPlayer extends AudioWorkletProcessor {
     this.stems = [];
     this.pos = 0; this.length = 0; this.speed = 1;
     this.playing = false; this.env = 0;
-    this.loop = null; // { a, b, count }
+    this.loop = null; // { a, b, speed and count for the next pass }
     this.count = null; // running count-in: { pos: where the music starts, clicks, total, now, next }
     this.beats = null; this.nextBeat = 0; this.clickOn = false; this.clickAge = 1e9; this.clickAccent = false;
     this.epoch = 0; this.sinceReport = 0;
@@ -175,6 +175,8 @@ class StemPlayer extends AudioWorkletProcessor {
         this.pos += this.speed;
         if (this.count) { /* fading out under the count; it sets the position when it ends */ }
         else if (this.loop && before < this.loop.b && this.pos >= this.loop.b) {
+          this.speed = this.loop.speed;
+          this.port.postMessage({ looped: true, speed: this.speed });
           if (this.loop.count) this.startCount(this.loop.a, this.loop.count);
           else this.jump(this.loop.a + (this.pos - this.loop.b));
         } else if (this.pos >= this.length) {

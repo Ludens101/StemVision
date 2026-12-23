@@ -12,6 +12,9 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 
 - **One sheet per part**: scrolling TAB, staff, piano roll or drum hits, big follow-along lyrics, a full written score to print, or a note list.
 - **Practice tools**: 30–150% speed **without changing the pitch**, gapless loops (drag across the bar numbers), a metronome that follows the song's real beats, a one-bar count-in before playing and before each loop, mute/solo/volume per part.
+- **Speed trainer**: repeats a loop and plays it a little faster each time, for example from 60% to 100% in steps of 5%.
+- **Sections**: name the verse, chorus or solo, then jump there or loop it with a click.
+- **Song names**: give a song a proper title and artist in the *Library*; downloads use them too.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
 - **Transcribe again**: rewrites the notes, drums and beats of a saved song from its separated audio in seconds, without touching the lyrics. Parts you edited by hand can keep their notes. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
 - **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits cannot be edited yet.

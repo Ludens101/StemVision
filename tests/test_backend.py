@@ -195,6 +195,22 @@ class Projects(unittest.TestCase):
             self.assertEqual([saved["notes"][p][0]["midi"] for p in ("guitar", "bass")], [50, bass])
             self.assertEqual((saved["edited_parts"], saved["bpm"]), (edited, 90))
 
+    def test_renaming_a_song(self):
+        server.api_rename("aaaa", server.SongName(title=" Vol. 2: Live ", artist="AC/DC"))
+        song = next(p for p in server.api_list_projects()["projects"] if p["id"] == "aaaa")
+        self.assertEqual((song["title"], song["artist"], song["filename"]), ("Vol. 2: Live", "AC/DC", "Пісня: 1.mp3"))
+        self.assertEqual(server._download_name("aaaa", "bass.wav"), "AC_DC - Vol. 2_ Live - bass.wav")
+        server.api_rename("aaaa", server.SongName(title="", artist="AC/DC"))
+        self.assertEqual(server._download_name("aaaa", "bass.wav"), "Пісня_ 1 - bass.wav")
+
+    def test_sections_are_saved_in_order(self):
+        rows = [server.Section(start=20, name="Chorus"), server.Section(start=0, name="Intro")]
+        server.api_update_sections("aaaa", server.SectionsUpdate(sections=rows))
+        saved = json.loads((self.dir / "aaaa" / "analysis.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["sections"], [{"start": 0.0, "name": "Intro"}, {"start": 20.0, "name": "Chorus"}])
+        with self.assertRaises(HTTPException):
+            server.api_update_sections("nope", server.SectionsUpdate(sections=[]))
+
     def test_download_name_is_safe(self):
         self.assertEqual(server._download_name("aaaa", "bass.wav"), "Пісня_ 1 - bass.wav")
 

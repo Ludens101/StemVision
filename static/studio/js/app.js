@@ -24,6 +24,8 @@ const songName = (file) => {
   const name = file.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
   return (name.includes(' ') ? name : name.replace(/-/g, ' ').trim()) || file; // "my-song-name" was made for a web address
 };
+/** What a song is called: the name given by hand, or else one made from the file name. */
+const nameOf = (song) => (song.title ? [song.artist, song.title].filter(Boolean).join(' – ') : songName(song.filename));
 const PART_ORDER = ['vocals', 'guitar', 'bass', 'drums', 'piano', 'other'];
 const LIVE = ['roll', 'tab', 'staff', 'grid'];
 const modesOf = (part) => ({ vocals: ['lyrics', 'roll', 'staff'], drums: ['grid', 'staff'], guitar: ['tab', 'staff', 'roll'], bass: ['tab', 'staff', 'roll'] }[part] || ['roll', 'staff']).concat('score', 'list');
@@ -33,6 +35,7 @@ const modesOf = (part) => ({ vocals: ['lyrics', 'roll', 'staff'], drums: ['grid'
 const PREFS = 'stemvision_studio';
 const prefs = {
   countIn: false, zoom: 6, labels: true, merge: true, snap: true, dark: false, perLine: 0, scoreKind: 'both', volume: 1,
+  trainer: { from: 60, to: 100, step: 5, every: 1 },
   modes: {}, tuning: { guitar: 'auto', bass: 'auto' }, position: { guitar: 'auto', bass: 'auto' }, songs: {},
   ...JSON.parse(localStorage.getItem(PREFS) || '{}'),
 };
@@ -44,7 +47,7 @@ let mix = {}, loop = null, loopOn = false, lastTime = 0;
 let editing = false, picked = null, ghost = null; // `picked` is one of project.notes, `ghost` a note while it is dragged
 let score = null, drawn = {}; // `drawn` remembers what is on screen, so unchanged things are not touched each frame
 
-const engine = new Engine({ onEnded: () => { refreshPlay(); invalidate(); }, onPeaks: (peaks) => { if (engine.playing) showPeaks(peaks); } });
+const engine = new Engine({ onEnded: () => { refreshPlay(); invalidate(); }, onPeaks: (peaks) => { if (engine.playing) showPeaks(peaks); }, onSpeed: () => showSpeed() });
 const mode = () => { const m = modesOf(part); return m.includes(prefs.modes[part]) ? prefs.modes[part] : m[0]; };
 
 async function api(path, options) {
@@ -77,9 +80,9 @@ async function openProject(id) {
   if (!parts.includes(part)) part = parts[0];
   mix = Object.fromEntries(parts.map((p) => [p, { volume: 1, mute: false, solo: false }]));
   loop = null; loopOn = false; lastTime = 0;
+  setTrainer(null);
   $('empty').hidden = true; $('studio').hidden = false;
-  $('songTitle').textContent = document.title = songName(project.filename);
-  $('songTitle').title = project.filename;
+  showName();
   $('total').textContent = clock(project.duration);
   readSong();
   buildMixer();
@@ -243,7 +246,7 @@ function showScore() {
     return el;
   });
   $('score').replaceChildren(
-    h('header', {}, h('h2', {}, songName(project.filename)), h('span', {}, [t(part), key.name, `${project.bpm} BPM`, fretted ? tuningOf(part).label : ''].filter(Boolean).join(' · '))),
+    h('header', {}, h('h2', {}, nameOf(project)), h('span', {}, [t(part), key.name, `${project.bpm} BPM`, fretted ? tuningOf(part).label : ''].filter(Boolean).join(' · '))),
     ...score.elements);
 }
 
@@ -321,6 +324,7 @@ function drawRuler() {
     if (time >= 0 && time < project.duration) marks.push(h('span', { style: `left:${(time / project.duration) * 100}%` }, String(b + 1)));
   }
   $('ruler').replaceChildren(...marks);
+  showSections();
 }
 
 function timeAtX(e) {
@@ -375,12 +379,20 @@ function stepBar(dir) {
 }
 function setSpeed(v) {
   engine.setSpeed(clamp(Math.round(v * 20) / 20, 0.3, 1.5));
+  showSpeed();
+}
+function showSpeed() {
+  const tr = engine.trainer;
   $('speed').textContent = `${Math.round(engine.speed * 100)}%`;
   $('speed').setAttribute('aria-pressed', engine.speed !== 1);
+  $('speedCap').textContent = tr ? t('speedTo', { n: Math.round(tr.to * 100) }) : t('speed');
+  $('trainer').setAttribute('aria-pressed', !!tr);
+  $('trainer').title = t(tr ? 'trainerStop' : 'trainerTitle');
 }
 
 function setLoop(next, on) {
   loop = next; loopOn = !!next && on;
+  if (!loopOn && engine.trainer) setTrainer(null);
   engine.setLoop(loopOn ? loop : null);
   showLoop();
 }
@@ -406,6 +418,114 @@ function loopEdge(edge) {
     : { a: loop && loop.a < time - 0.2 ? loop.a : Math.max(0, time - bar), b: time };
   if (next.b - next.a > 0.2) setLoop(next, true);
 }
+// ---------------------------------------------------------------- speed trainer
+
+function setTrainer(trainer) { engine.setTrainer(trainer); showSpeed(); }
+/** What the trainer repeats: the loop, or the section or four bars at the playhead. */
+function trainerLoop() {
+  if (loop) return loop;
+  const now = engine.time(), i = sectionAt(now);
+  if (i >= 0) return sectionSpan(i);
+  const bar = grid.barAt(now + 0.05);
+  return { a: Math.max(0, grid.barTime(bar)), b: Math.min(project.duration, grid.barTime(Math.min(grid.bars, bar + 4))) };
+}
+function toggleTrainer() {
+  if (!project || $('play').disabled) return;
+  if (engine.trainer) { setTrainer(null); return; }
+  const span = trainerLoop(), i = sectionAt(engine.time());
+  const what = i >= 0 ? `“${project.sections[i].name}”` : t('trBars', { a: grid.barAt(span.a + 0.05) + 1, b: grid.barAt(span.b - 0.05) + 1 });
+  $('trainerHint').textContent = loop ? t('trainerLoop') : t('trainerNoLoop', { what });
+  const { from, step, every } = prefs.trainer;
+  const fill = (id, values, value, text = (n) => `${n}%`) => {
+    $(id).replaceChildren(...values.map((n) => h('option', { value: n }, text(n))));
+    $(id).value = values.includes(value) ? value : values[0];
+  };
+  const speeds = Array.from({ length: 25 }, (_, n) => 30 + n * 5);
+  const fillTo = () => fill('trTo', speeds.filter((n) => n > Number($('trFrom').value)), prefs.trainer.to);
+  fill('trFrom', speeds.slice(0, -1), from);
+  fillTo();
+  $('trFrom').onchange = fillTo;
+  fill('trStep', [5, 10, 15, 20], step);
+  fill('trEvery', [1, 2, 3, 4], every, (n) => (n === 1 ? t('trEach') : t('trEveryN', { n })));
+  $('trainerDlg').showModal();
+}
+$('trainerForm').onsubmit = () => {
+  const v = (id) => Number($(id).value);
+  prefs.trainer = { from: v('trFrom'), to: v('trTo'), step: v('trStep'), every: v('trEvery') };
+  savePrefs();
+  const { from, to, step, every } = prefs.trainer;
+  setLoop(trainerLoop(), true);
+  seek(loop.a);
+  setSpeed(from / 100);
+  setTrainer({ to: to / 100, step: step / 100, every });
+  if (!engine.playing) togglePlay();
+};
+
+// ---------------------------------------------------------------- sections
+
+const sectionAt = (time) => (project.sections || []).findLastIndex((s) => s.start <= time + 0.02);
+const sectionSpan = (i) => ({ a: project.sections[i].start, b: project.sections[i + 1]?.start ?? project.duration });
+function showSections() {
+  $('sections').replaceChildren(...(project.sections || []).map((s, i) => {
+    const { a, b } = sectionSpan(i);
+    return h('button', { title: s.name, onclick: () => goToSection(i), style: `left:${(a / project.duration) * 100}%;width:calc(${((b - a) / project.duration) * 100}% - 1px)` }, s.name);
+  }));
+  $('sectionEdit').hidden = !project.sections?.length;
+  delete drawn.section;
+  invalidate();
+}
+/** Jumps there and moves the loop along, so the Loop button repeats this section. */
+function goToSection(i) { setLoop(sectionSpan(i), loopOn); seek(loop.a); }
+
+/** One row of the editor. A row whose bar is not changed keeps its exact start. */
+function sectionRow({ start, name }) {
+  const bar = grid.barAt(start + 0.05) + 1;
+  const barIn = h('input', { type: 'number', min: 1, max: grid.bars, value: bar, required: true, 'aria-label': t('sectionStart') });
+  const nameIn = h('input', { type: 'text', maxLength: 40, value: name, placeholder: t('sectionName'), 'aria-label': t('sectionName'), required: true });
+  nameIn.setAttribute('list', 'sectionNames');
+  const row = h('div', { className: 'section-row' }, h('span', {}, t('c_bar')), barIn, nameIn,
+    h('button', { type: 'button', className: 'btn', onclick: () => row.remove() }, t('del')));
+  row.read = () => ({ start: Number(barIn.value) === bar ? start : Math.max(0, grid.barTime(Number(barIn.value) - 1)), name: nameIn.value.trim() || t('section') });
+  row.nameIn = nameIn;
+  return row;
+}
+function openSections(add) {
+  if (!project) return;
+  const rows = (project.sections || []).map(sectionRow);
+  $('sectionNames').replaceChildren(...t('sectionNames').split(', ').map((value) => h('option', { value })));
+  $('sectionsError').textContent = '';
+  $('sectionRows').replaceChildren(...rows);
+  $('sectionsDlg').showModal();
+  if (add) addSection();
+}
+/** A new row for the bar that is playing. If one starts there already: that one, or with `more` a row 8 bars after the last. */
+function addSection(more) {
+  let start = Math.max(0, grid.barTime(grid.barAt(engine.time() + 0.05)));
+  const rows = [...$('sectionRows').children];
+  let row = rows.find((r) => Math.abs(r.read().start - start) < 0.05);
+  if (row && more) {
+    const last = grid.barAt(Math.max(...rows.map((r) => r.read().start)) + 0.05);
+    start = Math.max(0, grid.barTime(Math.min(grid.bars - 1, last + 8)));
+    row = null;
+  }
+  if (!row) {
+    row = sectionRow({ start, name: '' });
+    const next = rows.find((r) => r.read().start > start);
+    if (next) next.before(row); else $('sectionRows').append(row);
+  }
+  row.nameIn.focus();
+}
+$('sectionsForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const { id } = project, byStart = new Map([...$('sectionRows').children].map((r) => r.read()).map((s) => [s.start.toFixed(2), s]));
+  try {
+    const { sections } = await api(`/api/projects/${id}/sections`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sections: [...byStart.values()] }) });
+    if (project?.id === id) { project.sections = sections; showSections(); }
+  } catch (err) { $('sectionsError').textContent = t('error', { msg: err.message }); return; }
+  $('sectionsDlg').close();
+  toast(t('sectionsSaved'));
+};
+
 function setCountIn(on) { prefs.countIn = on; savePrefs(); engine.setCountIn(on); $('countIn').setAttribute('aria-pressed', on); }
 function setClick(on) { engine.setClick(on); $('click').setAttribute('aria-pressed', on); }
 
@@ -428,6 +548,7 @@ function render() {
     put('bar', engine.counted !== null ? t('counting', { n: Math.max(1, engine.counted) }) : `${t('bar', { n: Math.floor(beat / grid.perBar) + 1 })}.${Math.floor(beat % grid.perBar) + 1}`, (v) => { $('barNow').textContent = v; });
   }
 
+  put('section', sectionAt(now), (v) => { [...$('sections').children].forEach((el, i) => el.classList.toggle('now', i === v)); });
   const chords = project.chords || [];
   const ci = chords.findIndex((c) => now >= c.start && now < c.end);
   const current = ci >= 0 ? key.chord(chords[ci].chord) : '';
@@ -721,10 +842,12 @@ async function loadSongs() {
 }
 function showSongs() {
   const q = $('search').value.trim().toLowerCase();
-  const found = songs.filter((s) => songName(s.filename).toLowerCase().includes(q));
+  const found = songs.filter((s) => `${nameOf(s)} ${s.filename}`.toLowerCase().includes(q));
   $('songs').replaceChildren(...found.map((s) => {
     const actions = h('div', { className: 'row' });
-    const idle = () => actions.replaceChildren(h('button', { className: 'btn', 'aria-label': `${t('del')}: ${songName(s.filename)}`, onclick: ask }, t('del')));
+    const idle = () => actions.replaceChildren(
+      h('button', { className: 'btn', 'aria-label': `${t('rename')}: ${nameOf(s)}`, onclick: () => openName(s) }, t('renameShort')),
+      h('button', { className: 'btn', 'aria-label': `${t('del')}: ${nameOf(s)}`, onclick: ask }, t('del')));
     const ask = () => {
       const keep = h('button', { className: 'btn', onclick: idle }, t('keep'));
       actions.replaceChildren(h('button', { className: 'btn danger', onclick: () => deleteSong(s.id) }, t('delSure')), keep);
@@ -733,11 +856,35 @@ function showSongs() {
     idle();
     return h('div', { className: `song-row${s.id === project?.id ? ' current' : ''}` },
       h('button', { className: 'open', title: s.filename, onclick: () => { $('libraryDlg').close(); openProject(s.id); } },
-        h('strong', {}, songName(s.filename)),
+        h('strong', {}, nameOf(s)),
         h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name].filter(Boolean).join(' · '))),
       actions);
   }));
   if (!found.length) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
+}
+function showName() {
+  $('songTitle').textContent = document.title = nameOf(project);
+  $('songTitle').title = project.filename;
+}
+function openName(song) {
+  // A file is often called "Artist - Title"
+  const [artist, title] = song.title ? [song.artist, song.title] : /^(.+?) [-–] (.+)$/.exec(songName(song.filename))?.slice(1) || ['', songName(song.filename)];
+  $('titleIn').value = title; $('artistIn').value = artist;
+  $('nameHint').textContent = t('nameHint', { file: song.filename });
+  $('nameError').textContent = '';
+  $('nameForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const name = await api(`/api/projects/${song.id}/name`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: $('titleIn').value, artist: $('artistIn').value }) });
+      Object.assign(song, name);
+      if (project?.id === song.id) { Object.assign(project, name); showName(); if (mode() === 'score') showPart(); }
+    } catch (err) { $('nameError').textContent = t('error', { msg: err.message }); return; }
+    $('nameDlg').close();
+    showSongs();
+    toast(t('renamed'));
+  };
+  $('nameDlg').showModal();
+  $('titleIn').select();
 }
 async function deleteSong(id) {
   try {
@@ -770,13 +917,14 @@ let file = null;
 function chooseFile(f) { file = f || null; $('fileName').textContent = file ? file.name : t('pickFile'); $('startBtn').disabled = !file; }
 function openNew(f) { chooseFile(f); $('file').value = ''; if (!$('newDlg').open) $('newDlg').showModal(); }
 
+const jobName = ({ name, projectId }) => { const song = songs.find((s) => s.id === projectId); return song ? nameOf(song) : songName(name); };
 function showJob(id, change) {
   const job = jobs.get(id);
   if (!job) return;
   Object.assign(job, change);
   if (!job.el) {
     job.text = h('span'); job.button = h('button', { className: 'btn' });
-    job.el = h('div', { className: 'job' }, h('strong', {}, songName(job.name)), job.text, job.button);
+    job.el = h('div', { className: 'job' }, h('strong', {}, jobName(job)), job.text, job.button);
     $('jobs').append(job.el);
   }
   job.el.classList.toggle('failed', !!job.failed);
@@ -914,7 +1062,7 @@ async function updated(id, name) {
       refreshSong();
     } catch (err) { toast(t('error', { msg: err.message })); return; }
   }
-  toast(t('updated', { name: songName(name) }));
+  toast(t('updated', { name: jobName({ name, projectId: id }) }));
 }
 function refreshSong() { readSong(); drawRuler(); showLoop(); showPart(); }
 
@@ -950,6 +1098,10 @@ $('nextBar').onclick = () => stepBar(1);
 $('slower').onclick = () => setSpeed(engine.speed - 0.05);
 $('faster').onclick = () => setSpeed(engine.speed + 0.05);
 $('speed').onclick = () => setSpeed(1);
+$('trainer').onclick = toggleTrainer;
+$('sectionAdd').onclick = () => openSections(true);
+$('sectionEdit').onclick = () => openSections(false);
+$('sectionMore').onclick = () => addSection(true);
 $('loopA').onclick = () => loopEdge('a');
 $('loopB').onclick = () => loopEdge('b');
 $('loopOn').onclick = () => setLoop(loop, !loopOn);
@@ -1055,6 +1207,7 @@ const KEYS = {
   Space: togglePlay, ArrowLeft: () => stepBar(-1), ArrowRight: () => stepBar(1), Home: () => seek(0),
   BracketLeft: () => loopEdge('a'), BracketRight: () => loopEdge('b'), KeyL: () => loop && setLoop(loop, !loopOn),
   KeyM: () => { mix[part].mute = !mix[part].mute; applyMix(); }, KeyS: () => { mix[part].solo = !mix[part].solo; applyMix(); },
+  KeyT: toggleTrainer,
   KeyE: () => (editing ? stopEditing() : startEditing()),
   KeyC: () => setClick(!engine.clickOn), KeyI: () => setCountIn(!engine.countIn), Minus: () => setSpeed(engine.speed - 0.05), Equal: () => setSpeed(engine.speed + 0.05),
 };
@@ -1092,18 +1245,18 @@ function showText() {
   $('perLine').value = prefs.perLine;
   $('keys').replaceChildren(...[
     [t('k_space'), 'k_play'], ['← →', 'k_bars'], ['Home', 'k_start'], [t('k_ruler'), 'k_rulerDo'], ['[  ]', 'k_loop'], ['L', 'k_loopOn'],
-    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'], ['E', 'k_edit'], null,
+    ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'], ['T', 'k_trainer'], ['E', 'k_edit'], null,
     ['↑ ↓', 'k_pitch'], ['0 – 9', 'k_fret'], ['Shift + ↑ ↓', 'k_string'], ['← →', 'k_move'], ['Shift + ← →', 'k_length'], [',  .', 'k_pick'],
     ['N', 'k_add'], ['Delete', 'k_delete'], ['Ctrl + Z, Y', 'k_undo'],
   ].flatMap((row) => (row ? [h('dt', {}, row[0]), h('dd', {}, t(row[1]))] : [h('dt', { className: 'head' }, t('k_editing'))])));
   chooseFile(file);
   setZoom(prefs.zoom);
   refreshPlay();
+  showSpeed();
   showHardware();
   showLoop();
   if (project) {
     key = new Key(project.key); cache = {}; drawn = {};
-    $('songTitle').textContent = songName(project.filename);
     buildMixer(); applyMix(); showPart();
   }
 }

@@ -1,6 +1,12 @@
 /* English and Ukrainian texts. The language choice is shared with the old UI. */
 const TEXT = {
   en: {
+    rename: 'Rename song', renameShort: 'Rename', title: 'Title', artist: 'Artist', save: 'Save', renamed: 'Song renamed.', nameHint: 'The file is “{file}”. Leave the title empty to show the file name.',
+    sections: 'Sections', section: 'Section', sectionAdd: 'Add section', sectionEdit: 'Edit', sectionsHint: 'A section lasts until the next one starts. Click it above the mixer to jump there, then turn on Loop to repeat it.',
+    sectionStart: 'Starts at bar', sectionName: 'Name', sectionNames: 'Intro, Verse, Pre-chorus, Chorus, Bridge, Solo, Breakdown, Outro', sectionsSaved: 'Sections saved.',
+    trainer: 'Trainer', trainerTitle: 'Speed trainer', trainerStop: 'Stop the speed trainer', speedTo: 'Speed, up to {n}%', trFrom: 'Start at', trTo: 'Finish at', trStep: 'Faster by', trEvery: 'How often', trStart: 'Start',
+    trEach: 'Every repeat', trEveryN: 'Every {n} repeats', trainerLoop: 'Your loop gets a little faster as it repeats.', trainerNoLoop: 'Repeats {what} and gets a little faster each time. To practice something else, set a loop first.', k_trainer: 'Start or stop the speed trainer',
+    trBars: 'bars {a}–{b}',
     library: 'Library', newSong: 'New song', sound: 'Sound', more: 'More', language: 'Language', close: 'Close', cancel: 'Cancel',
     shortcuts: 'Keyboard shortcuts', oldUi: 'Open the old interface',
     outputDevice: 'Play through', systemDefault: 'System default', deviceN: 'Output {n}', findDevices: 'Show device names', testSound: 'Test sound',
@@ -54,6 +60,12 @@ const TEXT = {
     k_move: 'Earlier or later', k_length: 'Shorter or longer', k_pick: 'Previous or next note', k_add: 'Add a note at the red line', k_delete: 'Delete the note', k_undo: 'Undo, redo', k_ruler: 'Drag on the bar numbers', k_rulerDo: 'Loop those bars', k_space: 'Space',
   },
   uk: {
+    rename: 'Перейменувати пісню', renameShort: 'Назва', title: 'Назва', artist: 'Виконавець', save: 'Зберегти', renamed: 'Пісню перейменовано.', nameHint: 'Файл: «{file}». Залиште назву порожньою, щоб показувати ім’я файлу.',
+    sections: 'Розділи', section: 'Розділ', sectionAdd: 'Додати розділ', sectionEdit: 'Змінити', sectionsHint: 'Розділ триває до початку наступного. Клацніть його над мікшером, щоб перейти туди, а потім увімкніть петлю, щоб повторювати.',
+    sectionStart: 'Починається з такту', sectionName: 'Назва', sectionNames: 'Вступ, Куплет, Передприспів, Приспів, Бридж, Соло, Брейкдаун, Кінцівка', sectionsSaved: 'Розділи збережено.',
+    trainer: 'Тренер', trainerTitle: 'Тренер швидкості', trainerStop: 'Зупинити тренера швидкості', speedTo: 'Швидкість, до {n}%', trFrom: 'Почати з', trTo: 'Закінчити на', trStep: 'Швидше на', trEvery: 'Як часто', trStart: 'Почати',
+    trEach: 'Кожен повтор', trEveryN: 'Кожні {n} повтори', trainerLoop: 'Ваша петля з кожним повтором стає трохи швидшою.', trainerNoLoop: 'Повторює {what} і щоразу стає трохи швидше. Щоб вчити інше місце, спершу задайте петлю.', k_trainer: 'Увімкнути або зупинити тренера швидкості',
+    trBars: 'такти {a}–{b}',
     library: 'Бібліотека', newSong: 'Нова пісня', sound: 'Звук', more: 'Ще', language: 'Мова', close: 'Закрити', cancel: 'Скасувати',
     shortcuts: 'Клавіші керування', oldUi: 'Відкрити старий інтерфейс',
     outputDevice: 'Відтворювати через', systemDefault: 'Системний пристрій', deviceN: 'Вихід {n}', findDevices: 'Показати назви', testSound: 'Перевірити звук',

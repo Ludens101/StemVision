@@ -170,6 +170,8 @@ def _project_summary(meta_file: Path) -> Dict:
     summary = {
         "id": data.get("id", name),
         "filename": data.get("filename", name),
+        "title": data.get("title", ""),
+        "artist": data.get("artist", ""),
         "created_at": data.get("created_at", ""),
         "duration": data.get("duration", 0),
         "bpm": data.get("bpm", 0),
@@ -360,6 +362,46 @@ class LyricLine(BaseModel):
     words: List[LyricWord] = []
 
 
+def _save_fields(project_id: str, changes: Dict):
+    """For what the user typed in: nothing else in the project depends on it."""
+    meta_file = PROJECTS_DIR / _safe_id(project_id) / "analysis.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    with PROJECT_LOCK:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        data.update(changes)
+        write_json_atomic(meta_file, data)
+
+
+class SongName(BaseModel):
+    title: str = Field("", max_length=200)  # empty: show the file name
+    artist: str = Field("", max_length=200)
+
+
+@app.post("/api/projects/{project_id}/name")
+def api_rename(project_id: str, payload: SongName):
+    name = {"title": payload.title.strip(), "artist": payload.artist.strip()}
+    _save_fields(project_id, name)
+    return name
+
+
+class Section(BaseModel):
+    """A named place such as a verse. It lasts until the next section starts."""
+    start: float = Field(ge=0, allow_inf_nan=False)
+    name: str = Field(min_length=1, max_length=40)
+
+
+class SectionsUpdate(BaseModel):
+    sections: List[Section] = Field(max_length=200)
+
+
+@app.post("/api/projects/{project_id}/sections")
+def api_update_sections(project_id: str, payload: SectionsUpdate):
+    sections = [s.model_dump() for s in sorted(payload.sections, key=lambda s: s.start)]
+    _save_fields(project_id, {"sections": sections})
+    return {"sections": sections}
+
+
 class LyricsUpdate(BaseModel):
     lyrics: List[LyricLine]
 
@@ -368,14 +410,8 @@ class LyricsUpdate(BaseModel):
 def api_update_lyrics(project_id: str, payload: LyricsUpdate):
     pid = _safe_id(project_id)
     pdir = PROJECTS_DIR / pid
-    meta_file = pdir / "analysis.json"
-    if not meta_file.exists():
-        raise HTTPException(status_code=404, detail="Project not found")
     lyrics = [ln.model_dump() for ln in payload.lyrics]
-    with PROJECT_LOCK:
-        data = json.loads(meta_file.read_text(encoding="utf-8"))
-        data["lyrics"] = lyrics
-        write_json_atomic(meta_file, data)
+    _save_fields(pid, {"lyrics": lyrics})
     (pdir / "lyrics.lrc").write_text(format_lrc(lyrics), encoding="utf-8")
     return {"ok": True}
 
@@ -445,7 +481,8 @@ def api_reanalyze_drums(project_id: str):
 def _download_name(pid: str, suffix: str) -> str:
     """'My Song.mp3' + 'bass.wav' -> 'My Song - bass.wav'"""
     try:
-        name = Path(_project_summary(PROJECTS_DIR / pid / "analysis.json")["filename"]).stem
+        song = _project_summary(PROJECTS_DIR / pid / "analysis.json")
+        name = " - ".join(filter(None, (song["artist"], song["title"]))) if song["title"] else Path(song["filename"]).stem
     except Exception:
         name = pid
     return f"{re.sub(r'[<>:\"/|?*]+', '_', name)} - {suffix}"
