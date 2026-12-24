@@ -1,5 +1,5 @@
 /* The written score as a MusicXML 4.0 file, for MuseScore, Guitar Pro, Sibelius and others. */
-import { DRUMS, PARTS, ROOTS, splitChord, writeRhythm } from './music.js';
+import { CYMBALS, DRUMS, PARTS, ROOTS, splitChord, writeRhythm } from './music.js';
 import { BEAT } from './rhythm.js';
 
 const esc = (s) => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -12,7 +12,7 @@ const KINDS = {
 };
 const PROGRAMS = { vocals: 53, guitar: 30, bass: 34, piano: 1, other: 81 }; // General MIDI, counted from 1
 const DRUM_KIT = { // where each piece is written, and its General MIDI note
-  hihat: ['Hi-hat', 'G', 5, 42], toms: ['Tom', 'E', 5, 45], snare: ['Snare', 'C', 5, 38], kick: ['Kick', 'F', 4, 36],
+  crash: ['Crash', 'A', 5, 49], ride: ['Ride', 'F', 5, 51], hihat: ['Hi-hat', 'G', 5, 42], toms: ['Tom', 'E', 5, 45], snare: ['Snare', 'C', 5, 38], kick: ['Kick', 'F', 4, 36],
 };
 
 /**
@@ -130,7 +130,7 @@ function notesXml(o, p, id, staff, item, size, s, count, text) {
     const chord = i ? '<chord/>' : '', lyric = !i && text ? `<lyric number="1"><syllabic>single</syllabic><text>${esc(text)}</text></lyric>` : '';
     if (staff.clef === 'drums') {
       const [, step, octave] = DRUM_KIT[n];
-      return `<note>${chord}<unpitched><display-step>${step}</display-step><display-octave>${octave}</display-octave></unpitched><duration>${item.len}</duration><instrument id="${id}-${n}"/>${where}${length}<stem>up</stem>${n === 'hihat' ? '<notehead>x</notehead>' : ''}${on}${!i && tuplet ? `<notations>${tuplet}</notations>` : ''}</note>`;
+      return `<note>${chord}<unpitched><display-step>${step}</display-step><display-octave>${octave}</display-octave></unpitched><duration>${item.len}</duration><instrument id="${id}-${n}"/>${where}${length}<stem>up</stem>${CYMBALS.includes(n) ? '<notehead>x</notehead>' : ''}${on}${!i && tuplet ? `<notations>${tuplet}</notations>` : ''}</note>`;
     }
     const { step, alter, octave } = pitch(o.key, n.midi);
     const ties = [item.tied && 'stop', item.goesOn && 'start'].filter(Boolean);

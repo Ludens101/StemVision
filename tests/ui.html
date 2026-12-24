@@ -244,9 +244,9 @@ const tests = {
   'a drum hit under the mouse is found where it is drawn'() {
     const hits = [{ piece: 'hihat', start: 1 }, { piece: 'kick', start: 1 }, { piece: 'kick', start: 1.1 }];
     const scene = { mode: 'grid', hits, phrases: [] }, v = layout({ clientWidth: 1000, clientHeight: 400 }, scene, 1, 6);
-    hits.forEach((n) => same(noteAt(v, scene, v.x(n.start) + 3, v.y(n.piece === 'kick' ? 3 : 0)).note === n, true));
+    hits.forEach((n) => same(noteAt(v, scene, v.x(n.start) + 3, v.y(n.piece === 'kick' ? 5 : 2)).note === n, true));
     same([noteAt(v, scene, v.x(1), v.y(1)), noteAt(v, scene, v.x(1), 10)], [null, null]);
-    for (let i = 0; i < 4; i++) same(v.rowAt(v.y(i)), i);
+    for (let i = 0; i < 6; i++) same(v.rowAt(v.y(i)), i);
   },
   'a transposed song comes back exactly'() {
     const song = { key: 'F# minor', bpm: 90, notes: { bass: [N(30, 1, 2, { edited: true, string: 3 })] }, drums: { kick: [1] }, chords: [{ chord: 'A#m7', start: 0, end: 1 }, { chord: 'N.C.', start: 1, end: 2 }] };

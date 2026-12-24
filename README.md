@@ -24,7 +24,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Song names**: give a song a proper title and artist in the *Library*; downloads use them too.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
 - **Transcribe again**: rewrites the notes, drums, beats and chords of a saved song from its separated audio in seconds, without touching the lyrics. Notes and chords you edited by hand can be kept. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
-- **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits can be corrected the same way.
+- **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits can be corrected the same way. After one hit is moved to another drum, the rest of its run can follow with one click.
 - **Compact songs**: audio is stored as FLAC, about a quarter of the size with identical sound. *Library → Make songs smaller* converts songs saved by earlier versions, and checks every file before the original goes.
 - **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
 
@@ -44,7 +44,7 @@ The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also 
   - Dynamic programming fingering solver minimizes hand jumps and avoids unplayable chord stretches (>4 frets).
   - Detects the tuning, or choose one (**E / E♭ / D standard**, **Drop D / C / B**, **4-string / 5-string Bass**), hand-position presets (**Auto / Frets 0–5 / Frets 5–12**), and optional **1/16-note BPM grid quantization**.
 - **Physics-Based Multi-Label Drum Transcription**
-  - Classifies isolated drum hits into **Kick**, **Snare**, **Toms**, and **Hi-Hat / Crash** using multi-band spectral ratios and aligns patterns to the track's detected beats.
+  - Classifies isolated drum hits into **Kick**, **Snare**, **Toms**, **Hi-Hat**, **Ride** and **Crash** (cymbals by how they ring on after the hit) and aligns patterns to the track's detected beats.
   - Can be run again on saved projects without re-running Demucs.
 - **Full Printable Vector Sheet Music & Songsterr-Style TAB Mode**
   - Opens a full-song vector SVG score for any stem: **Treble Clef (`𝄞`)**, **Bass Clef (`𝄢`)**, **Piano Grand Staff (`𝄞 + 𝄢`)**, **5-Line Percussion Staff**, **TAB Only (Songsterr style with duration stems)**, or a **searchable Notes Table**.

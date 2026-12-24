@@ -1,5 +1,5 @@
 /* The live view: music scrolling past a fixed needle, drawn on one canvas. */
-import { DRUMS, PARTS } from './music.js';
+import { CYMBALS, DRUMS, PARTS } from './music.js';
 
 export const NEEDLE = 0.25; // where "now" sits, as a share of the width
 const FONT = 'Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif';
@@ -310,7 +310,7 @@ function staffNotes(v, notes, clef, bottomY, gap) {
   });
 }
 
-export const DRUM_ROWS = { hihat: 9, toms: 7, snare: 5, kick: 1 }; // staff rows above the bottom line
+export const DRUM_ROWS = { crash: 10, ride: 8, hihat: 9, toms: 7, snare: 5, kick: 1 }; // staff rows above the bottom line
 const HIT = 0.09;
 
 function drawDrumStaff(v, mid, gap) {
@@ -322,6 +322,7 @@ function drawDrumStaff(v, mid, gap) {
       if (time < v.t0 - 0.2 || time > v.t1 + 0.2) continue;
       const x = v.x(time), y = bottomY - DRUM_ROWS[piece] * gap / 2, now = v.t >= time && v.t - time < HIT;
       ctx.fillStyle = ctx.strokeStyle = now ? theme.stem : time < v.t ? theme.soft : theme.ink;
+      if (piece === 'crash') ctx.fillRect(x - gap, y - 1, gap * 2, 1.5); // the ledger line it sits on
       drumHead(ctx, piece, x, y, gap * (now ? 0.62 : 0.5));
       ctx.fillRect(x + gap * 0.5, y - gap * 2.6, 1.5, gap * 2.6);
     }
@@ -330,7 +331,7 @@ function drawDrumStaff(v, mid, gap) {
 
 function drumHead(ctx, piece, x, y, r) {
   ctx.beginPath();
-  if (piece === 'hihat') {
+  if (CYMBALS.includes(piece)) {
     ctx.lineWidth = Math.max(1.6, r / 4);
     ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r); ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r); ctx.stroke();
   } else { ctx.ellipse(x, y, r * 1.2, r * 0.9, -0.35, 0, Math.PI * 2); ctx.fill(); }

@@ -5,7 +5,7 @@ StemVision v2 — Local AI Audio Analysis Pipeline
   2. Demucs (htdemucs_6s / htdemucs) -> 6 or 4 studio-quality stems
   3. Basic Pitch (ONNX) -> polyphonic notes & MIDI for Guitar, Bass, Piano, Vocals
   4. Faster-Whisper -> word-level & line-level karaoke lyrics from clean vocals
-  5. Clean-stem Drum Transcription (Kick/Snare/Toms/Hi-Hat/Crash) + Chords + BPM + Key
+  5. Clean-stem Drum Transcription (Kick/Snare/Toms/Hi-Hat/Ride/Crash) + Chords + BPM + Key
 """
 
 import inspect
@@ -305,7 +305,8 @@ MELODIC_SPECS = [
     ("other",  36, 96, 80),  # Synth/Other
 ]
 # piece -> (General MIDI drum note, length in seconds, velocity)
-DRUM_MIDI = {"kick": (36, 0.08, 110), "snare": (38, 0.08, 105), "toms": (45, 0.10, 95), "hihat": (42, 0.05, 80)}
+DRUM_MIDI = {"kick": (36, 0.08, 110), "snare": (38, 0.08, 105), "toms": (45, 0.10, 95), "hihat": (42, 0.05, 80),
+             "ride": (51, 0.10, 80), "crash": (49, 0.30, 100)}
 MIDI_PPQ = 480
 
 
@@ -697,6 +698,77 @@ def track_beats(y: np.ndarray, sr: int, hop: int) -> Tuple[float, List[float]]:
     return bpm, [round(float(t), 3) for t in beats]
 
 
+def find_cymbals(S: np.ndarray, freqs: np.ndarray, sr: int, hop: int, onsets: List[int], drums: List[float]) -> Dict[str, List[float]]:
+    """
+    Tells hi-hat, ride and crash apart by what is left once the click of a hit has faded.
+      crash: the floor between hits jumps up and stays there for a good half second
+      ride:  hits inside a band that keeps ringing (also a crash or open hi-hat played like that)
+      hihat: dies away. One that falls on a kick, snare or tom counts only near hi-hats heard alone,
+             because the click of the drum itself reaches just as high.
+    S: magnitude spectrogram; onsets: frames of all hits; drums: times of the kick, snare and toms.
+    """
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+
+    band = (freqs >= 5500) & (freqs < 15000)
+    level = uniform_filter1d(10 * np.log10((S[band] ** 2).mean(axis=0) + 1e-9), 3)
+    top, n = float(np.percentile(level, 99.5)), len(level)
+    found: Dict[str, List[float]] = {"hihat": [], "ride": [], "crash": []}
+    if top < -40 or n < 20:
+        return found
+    level = level - top
+
+    def _frames(seconds: float) -> int:
+        return int(round(seconds * sr / hop))
+
+    def _part(i: int, start: float, stop: float) -> np.ndarray:
+        a = min(n - 1, max(0, i + _frames(start)))
+        return level[a:max(a + 1, min(n, i + _frames(stop) + 1))]
+
+    # Small bumps in a ringing band are hits too, though the drums as a whole hardly show them
+    rise = np.pad(level[4:] - level[:-4], 2)
+    peaks = np.flatnonzero((rise >= 3) & (rise == maximum_filter1d(rise, 2 * _frames(0.045) + 1)) & (np.roll(level, -4) > -30))
+    known = np.array(sorted(onsets) or [-n])
+    extra = [int(i) for i in peaks if np.abs(known - i).min() > _frames(0.05)]
+    beaten = np.array(sorted(drums) or [-9.0])
+
+    hits = []
+    frames = sorted([*onsets, *extra])
+    for i, following in zip(frames, [*frames[1:], n]):
+        gap = (following - i) * hop / sr
+        before = float(np.median(_part(i, -0.06, -0.015)))
+        peak = float(_part(i, 0, 0.045).max())
+        tail = float(np.median(_part(i, *((0.13, 0.21) if gap > 0.23 else (max(0.05, gap * 0.55), max(0.07, gap - 0.02))))))
+        floor_before, floor, floor_late = (
+            float(np.percentile(_part(i, *w), 10)) for w in ((-0.42, -0.02), (0.1, 0.42), (0.32, 0.6)))
+        time = round(i * hop / sr, 3)
+        on_drum = bool(np.abs(beaten - time).min() < 0.035)
+        kind = None
+        if floor - floor_before >= 7 and floor_late - floor_before >= 6 and floor > (-23 if on_drum else -28) and peak - before >= 6:
+            kind = "crash"
+        elif min(floor, floor_before) > -25:
+            if tail - before >= 0.8 or (not on_drum and peak - before >= 3):
+                kind = "ride"
+        elif peak > -30 and peak - before >= 6:
+            kind = "maybe" if on_drum else "hihat"
+        if kind:
+            hits.append([time, kind, tail])
+
+    for j, (time, kind, tail) in enumerate(hits):
+        ringing = [h[2] for h in hits[j + 1:j + 9] if h[1] == "ride" and h[0] - time < 3]
+        if kind == "crash" and len(ringing) >= 3 and tail < np.median(ringing) + 1.5:
+            hits[j][1] = "ride"  # no louder than the ringing hits it opens
+    alone = np.array([h[0] for h in hits if h[1] == "hihat"])
+    apart = {"crash": 0.25, "ride": 0.09, "hihat": 0.075}
+    for time, kind, _ in hits:
+        if kind == "maybe":
+            if (np.abs(alone - time) < 3).sum() < 3:
+                continue
+            kind = "hihat"
+        if all(not found[k] or time - found[k][-1] >= (apart[kind] if k == kind else 0.05) for k in found):
+            found[kind].append(time)
+    return found
+
+
 def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float, float, List[float]]:
     """
     Unified onset detection + multi-label acoustic classification on isolated Demucs drums.
@@ -767,7 +839,7 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
             unified_frames.append(f)
 
     if not unified_frames:
-        return {"kick": [], "snare": [], "toms": [], "hihat": []}, round(bpm, 1), first_beat, beats
+        return {piece: [] for piece in DRUM_MIDI}, round(bpm, 1), first_beat, beats
 
     # Extract per-onset attack energy & pre-hit flux across all detected hits
     feats = []
@@ -778,24 +850,20 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
         et = float(tom[a0:a1].max())
         esb = float(sn_body[a0:a1].max())
         esw = float(sn_wire[a0:a1].max())
-        ec = float(cym[a0:a1].max())
 
         fs = max(0.0, es - float(sub[p0:p1].mean()))
         ft = max(0.0, et - float(tom[p0:p1].mean()))
         fsb = max(0.0, esb - float(sn_body[p0:p1].mean()))
-        fsw = max(0.0, esw - float(sn_wire[p0:p1].mean()))
-        fc = max(0.0, ec - float(cym[p0:p1].mean()))
         t_sec = round(float(librosa.frames_to_time(f, sr=sr, hop_length=hop)), 3)
-        feats.append((t_sec, es, et, esb, esw, ec, fs, ft, fsb, fsw, fc))
+        feats.append((t_sec, es, et, esb, esw, fs, ft, fsb))
 
     arr_es = np.array([x[1] for x in feats])
     arr_et = np.array([x[2] for x in feats])
     arr_esb = np.array([x[3] for x in feats])
     arr_esw = np.array([x[4] for x in feats])
-    arr_fs = np.array([x[6] for x in feats])
-    arr_ft = np.array([x[7] for x in feats])
-    arr_fsb = np.array([x[8] for x in feats])
-    arr_fc = np.array([x[10] for x in feats])
+    arr_fs = np.array([x[5] for x in feats])
+    arr_ft = np.array([x[6] for x in feats])
+    arr_fsb = np.array([x[7] for x in feats])
 
     p_sub = float(np.percentile(arr_es, 75)) + 1e-6
     p_sub_f = float(np.percentile(arr_fs, 75)) + 1e-6
@@ -804,14 +872,12 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
     p_snb = float(np.percentile(arr_esb, 75)) + 1e-6
     p_snb_f = float(np.percentile(arr_fsb, 75)) + 1e-6
     p_snw = float(np.percentile(arr_esw, 75)) + 1e-6
-    p_cym_f = float(np.percentile(arr_fc, 65)) + 1e-6
 
     kick_times: List[float] = []
     snare_times: List[float] = []
     tom_times: List[float] = []
-    hihat_times: List[float] = []
 
-    for (t_sec, es, et, esb, esw, ec, fs, ft, fsb, fsw, fc) in feats:
+    for (t_sec, es, et, esb, esw, fs, ft, fsb) in feats:
         # 1. KICK: strong sub energy + sharp sub attack, not snare bleed, min 135ms refractory period
         is_kick = (
             es >= p_sub * 0.30
@@ -849,27 +915,19 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
             and (not tom_times or (t_sec - tom_times[-1]) >= 0.13)
         )
 
-        # 4. HI-HAT / CRASH: sharp high-band (>6.2kHz) flux OR high-frequency dominance (quiet hat solos)
-        cym_dominance = ec / (es + et + esb + 1e-5)
-        is_hat = (
-            (fc >= p_cym_f * 0.42 and ec >= 0.25)
-            or (cym_dominance >= 0.20 and fc >= 0.04)
-        ) and (not hihat_times or (t_sec - hihat_times[-1]) >= 0.075)
-
         if is_kick:
             kick_times.append(t_sec)
         if is_snare:
             snare_times.append(t_sec)
         if is_tom:
             tom_times.append(t_sec)
-        if is_hat:
-            hihat_times.append(t_sec)
 
     return {
         "kick": kick_times,
         "snare": snare_times,
         "toms": tom_times,
-        "hihat": hihat_times,
+        # 4. CYMBALS
+        **find_cymbals(S, freqs, sr, hop, unified_frames, kick_times + snare_times + tom_times),
     }, round(bpm, 1), first_beat, beats
 
 
@@ -906,7 +964,7 @@ def analyze_key(stems_dir: Path, stem_names: List[str]) -> str:
     return best_key
 
 
-CHORD_VERSION = 3  # stored with a song, so the UI can offer to update notes and chords found by an older method
+CHORD_VERSION = 4  # stored with a song, so the UI can offer to update notes and chords found by an older method
 CHORD_TYPES = {  # intervals, and how much better than a simpler chord it has to fit
     "": ((0, 4, 7), 0.03),
     "m": ((0, 3, 7), 0.03),
@@ -1159,8 +1217,8 @@ def run_full_pipeline(
     if progress_cb:
         progress_cb(
             90,
-            "Аналіз чистих ударних (Kick/Snare/Toms/Hi-Hat), BPM, тональності та акордів..."
-            if uk else "Analyzing clean drums (Kick/Snare/Toms/Hi-Hat), BPM, musical key & chords..."
+            "Аналіз чистих ударних (Kick/Snare/Toms/Cymbals), BPM, тональності та акордів..."
+            if uk else "Analyzing clean drums (Kick/Snare/Toms/Cymbals), BPM, musical key & chords..."
         )
     drums_hits, bpm, first_beat, beats = analyze_clean_drums(stem_file(stems_dir, "drums"))
     chords = analyze_chords(stems_dir, stem_names, notes_by_stem, beats, bpm, first_beat, duration)

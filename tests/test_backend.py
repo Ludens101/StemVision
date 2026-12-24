@@ -99,6 +99,55 @@ class Midi(unittest.TestCase):
         self.assertEqual([(round(n.start, 1), round(n.end, 1)) for n in got], [(1.0, 1.5), (1.5, 2.5)])
 
 
+class Cymbals(unittest.TestCase):
+    """Made-up cymbals: noise above 5 kHz that dies away at different speeds."""
+
+    def drums(self, seconds, **hits):
+        rng, y = np.random.default_rng(3), np.zeros(int(SR * seconds))
+        for piece, times in hits.items():
+            decay, loud, low = {"hihat": (45, 0.25, 5500), "ride": (1.6, 0.12, 5500), "crash": (1.8, 0.6, 3000), "snare": (22, 0.6, 200), "kick": (0, 0, 0)}[piece]
+            for t in times:
+                x = np.arange(int(SR * 2.5)) / SR
+                if piece == "kick":
+                    sound = np.sin(2 * np.pi * (55 + 60 * np.exp(-x * 40)) * x) * np.exp(-x * 18) + rng.normal(0, 0.3, len(x)) * np.exp(-x * 400)
+                else:
+                    spectrum = np.fft.rfft(rng.normal(0, 1, len(x)))
+                    spectrum[: int(low * 2.5)] = 0
+                    sound = np.fft.irfft(spectrum, len(x)) * np.exp(-x * decay) * loud
+                    if piece == "snare":
+                        sound += np.sin(2 * np.pi * 220 * x) * np.exp(-x * 25) * 0.6
+                a = int(t * SR)
+                y[a:a + len(x)] += sound[: len(y) - a]
+        with tempfile.TemporaryDirectory() as d:
+            sf.write(f"{d}/drums.wav", y / np.abs(y).max() * 0.8, SR, subtype="PCM_16")
+            return pipeline.analyze_clean_drums(Path(d, "drums.wav"))[0]
+
+    def same_times(self, got, want):
+        self.assertEqual(len(got), len(want), f"{got} instead of {want}")
+        for a, b in zip(got, want):
+            self.assertAlmostEqual(a, b, delta=0.03)
+
+    def test_crash_hihat_and_no_cymbal(self):
+        kick, snare = [0.5 + i for i in range(12)], [1.0 + i for i in range(12)]
+        plain = self.drums(13, kick=kick, snare=snare)
+        self.assertEqual([plain[p] for p in ("hihat", "ride", "crash")], [[], [], []])  # only clicks of the drums
+        hats = [0.5 + 0.25 * i for i in range(20)]
+        got = self.drums(13, kick=kick, snare=snare, hihat=hats, crash=[6.5, 10.5])
+        self.same_times(got["crash"], [6.5, 10.5])
+        self.same_times(got["hihat"][:20], hats)
+        self.assertLessEqual(len(got["hihat"]), 22)  # the clicks right after the last one may still pass
+
+    def test_a_ringing_row_is_ride(self):
+        ride = [1 + 0.5 * i for i in range(20)]
+        got = self.drums(13, kick=[0.5], crash=[0.5], ride=ride, hihat=[])
+        self.same_times(got["crash"], [0.5])
+        self.assertGreaterEqual(len(got["ride"]), 17)
+        self.assertLessEqual(len(got["hihat"]), 1)
+
+    def test_the_old_ui_gets_all_cymbals_in_one_row(self):
+        self.assertEqual(server._four_pieces({"kick": [1], "hihat": [2.0], "crash": [1.0, 2.0], "ride": [3.0]}), {"kick": [1], "snare": [], "toms": [], "hihat": [1.0, 2.0, 3.0]})
+
+
 class Starts(unittest.TestCase):
     def test_note_starts_move_onto_the_attack(self):
         sr, true = 22050, [0.5 + 0.37 * i for i in range(12)]
@@ -303,7 +352,7 @@ class Projects(unittest.TestCase):
         meta, old = self.melodic_song()
         answer = server.api_update_drums("aaaa", server.DrumsUpdate(drums={"kick": [2.0, 1.0], "hihat": [0.5]}))
         saved = json.loads(meta.read_text(encoding="utf-8"))
-        self.assertEqual(saved["drums"], {"kick": [1.0, 2.0], "snare": [], "toms": [], "hihat": [0.5]})
+        self.assertEqual(saved["drums"], {"kick": [1.0, 2.0], "snare": [], "toms": [], "hihat": [0.5], "ride": [], "crash": []})
         self.assertEqual((saved["notes"]["bass"], answer["edited_parts"], "drums" in answer["midi_files"]), (old, ["drums"], True))
         for bad in ({"cowbell": [1]}, {"kick": [-1]}, {"kick": [float("nan")]}):
             with self.assertRaises(ValueError):

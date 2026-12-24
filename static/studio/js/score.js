@@ -1,5 +1,5 @@
 /* The full score of one part as SVG systems, for reading along and for printing. */
-import { DRUMS, PARTS, writeRhythm } from './music.js';
+import { CYMBALS, DRUMS, PARTS, writeRhythm } from './music.js';
 import { BEAT } from './rhythm.js';
 import { BOTTOM_ROW, CLEF_FONT, DRUM_ROWS, signatureRows } from './live.js';
 
@@ -117,7 +117,7 @@ function drawStaff(out, o, staff, bars, y0, { left, xAt, barW }) {
         const y = Y(h.row);
         for (let r = -2; r >= h.row; r -= 2) out.push(`<path class="ln" d="M${f1(x - 9)} ${Y(r)}h18"/>`);
         for (let r = 10; r <= h.row; r += 2) out.push(`<path class="ln" d="M${f1(x - 9)} ${Y(r)}h18"/>`);
-        if (h.piece === 'hihat') out.push(`<path class="x" d="M${f1(x - 4)} ${y - 4}l8 8m0 -8l-8 8"/>`);
+        if (CYMBALS.includes(h.piece)) out.push(`<path class="x" d="M${f1(x - 4)} ${y - 4}l8 8m0 -8l-8 8"/>`);
         else out.push(`<ellipse class="${lengthOf(it) >= 24 && !drums ? 'open' : 'ink'}" cx="${f1(x)}" cy="${y}" rx="5.8" ry="4.2" transform="rotate(-20 ${f1(x)} ${y})"/>`);
         if ([9, 18, 36].includes(it.len) && !drums) out.push(`<circle class="ink" cx="${f1(x + 10)}" cy="${y - (h.row % 2 ? 0 : 3)}" r="1.6"/>`);
         if (drums) continue;

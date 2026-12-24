@@ -33,6 +33,7 @@ from backing import make_backing_track
 from backup import BackupError, clean_settings, read_backup, restore_song, unpacked_size, write_backup
 from pipeline import (
     BASE_DIR,
+    DRUM_MIDI,
     analyze_clean_drums,
     build_midi,
     format_lrc,
@@ -318,13 +319,22 @@ def api_list_projects():
     return {"projects": items, "folders": library["folders"]}
 
 
+def _four_pieces(drums: Dict) -> Dict:
+    """The previous UI knows one row for all cymbals."""
+    cymbals = sorted({t for piece in ("hihat", "ride", "crash") for t in drums.get(piece, [])})
+    return {**{p: drums.get(p, []) for p in ("kick", "snare", "toms")}, "hihat": cymbals}
+
+
 @app.get("/api/projects/{project_id}")
-def api_get_project(project_id: str):
+def api_get_project(project_id: str, request: Request):
     pid = _safe_id(project_id)
     meta_file = PROJECTS_DIR / pid / "analysis.json"
     if not meta_file.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    return JSONResponse(json.loads(meta_file.read_text(encoding="utf-8")))
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    if urlsplit(request.headers.get("referer", "")).path == "/old":
+        data["drums"] = _four_pieces(data.get("drums") or {})
+    return JSONResponse(data)
 
 
 @app.delete("/api/projects/{project_id}")
@@ -634,7 +644,7 @@ HitTimes = List[Annotated[float, Field(ge=0, allow_inf_nan=False)]]
 
 
 class DrumsUpdate(BaseModel):
-    drums: Dict[Literal["kick", "snare", "toms", "hihat"], Annotated[HitTimes, Field(max_length=50000)]]
+    drums: Dict[Literal["kick", "snare", "toms", "hihat", "ride", "crash"], Annotated[HitTimes, Field(max_length=50000)]]
 
 
 @app.post("/api/projects/{project_id}/drums")
@@ -644,7 +654,7 @@ def api_update_drums(project_id: str, payload: DrumsUpdate):
     pdir = PROJECTS_DIR / pid
     if not (pdir / "analysis.json").exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    drums = {piece: sorted(payload.drums.get(piece, [])) for piece in ("kick", "snare", "toms", "hihat")}
+    drums = {piece: sorted(payload.drums.get(piece, [])) for piece in DRUM_MIDI}
 
     def _merge(saved: Dict) -> Dict:
         _refuse_if_busy(pid)  # a running transcription would overwrite these hits when it ends

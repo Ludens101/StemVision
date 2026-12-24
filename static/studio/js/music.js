@@ -9,7 +9,8 @@ export const PARTS = {
   piano: { clef: 'grand', shift: 0 },
   other: { clef: 'treble', shift: 0 },
 };
-export const DRUMS = ['hihat', 'toms', 'snare', 'kick'];
+export const DRUMS = ['crash', 'ride', 'hihat', 'toms', 'snare', 'kick'];
+export const CYMBALS = ['crash', 'ride', 'hihat'];
 
 export const TUNINGS = {
   guitar: {

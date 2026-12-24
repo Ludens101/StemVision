@@ -747,6 +747,19 @@ function changeHit(change, join) {
   if (!next || (next.piece === n.piece && next.start === n.start)) return;
   const { drums, key: at } = putHit(drumsOf(), n, next);
   commit(drums, at, join);
+  if (next.piece !== n.piece) offerRun(n, next.piece, at);
+}
+/** After one hit went to another drum: the hits played on with it often belong there too. */
+function offerRun(hit, to, at) {
+  const near = 2.1 * beatSec(), row = drumsOf()[hit.piece], run = [];
+  for (let last = hit.start, i = row.findIndex((x) => x > last); i >= 0 && i < row.length && row[i] - last < near; i++) run.push(last = row[i]);
+  for (let last = hit.start, i = row.findLastIndex((x) => x < last); i >= 0 && last - row[i] < near; i--) run.push(last = row[i]);
+  if (run.length < 2) return;
+  const step = edits.done.at(-1);
+  toast(t('eRun', { n: run.length, from: t(`d_${hit.piece}`) }), t('eRunDo', { to: t(`d_${to}`) }), () => {
+    if (edits.done.at(-1) !== step || part !== 'drums') return; // something else was changed since
+    commit(run.reduce((drums, start) => putHit(drums, { piece: hit.piece, start }, { piece: to, start }).drums, drumsOf()), at);
+  });
 }
 const otherDrum = (piece, step) => DRUMS[DRUMS.indexOf(piece) - step]; // the list starts with the top row
 const movePitch = (step, join) => (inGrid() ? changeHit((o) => otherDrum(o.piece, step) && { ...o, piece: otherDrum(o.piece, step) }, join) : changeNote((o) => {
