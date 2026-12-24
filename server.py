@@ -24,12 +24,13 @@ from urllib.parse import quote, urlsplit
 
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, model_validator, field_validator
 
 from backing import make_backing_track
+from backup import BackupError, clean_settings, read_backup, restore_song, unpacked_size, write_backup
 from pipeline import (
     BASE_DIR,
     analyze_clean_drums,
@@ -178,6 +179,7 @@ def _project_summary(meta_file: Path) -> Dict:
         "filename": data.get("filename", name),
         "title": data.get("title", ""),
         "artist": data.get("artist", ""),
+        "copy": data.get("copy", False),
         "created_at": data.get("created_at", ""),
         "duration": data.get("duration", 0),
         "bpm": data.get("bpm", 0),
@@ -225,6 +227,17 @@ def _put_in_folder(pid: str, folder_id: Optional[str]):
         data["songs"].pop(pid, None)
         if folder_id:
             data["songs"][pid] = _find_folder(data, folder_id)["id"]
+
+    _change_folders(_move)
+
+
+def _put_in_named_folder(pid: str, name: str):
+    def _move(data: Dict):
+        folder = next((f for f in data["folders"] if f["name"].casefold() == name.casefold()), None)
+        if not folder:
+            folder = {"id": uuid.uuid4().hex[:12], "name": name}
+            data["folders"].append(folder)
+        data["songs"][pid] = folder["id"]
 
     _change_folders(_move)
 
@@ -674,14 +687,19 @@ def api_reanalyze_drums(project_id: str):
     ))
 
 
-def _download_name(pid: str, suffix: str) -> str:
-    """'My Song.mp3' + 'bass.wav' -> 'My Song - bass.wav'"""
+def _file_name_of(pid: str) -> str:
+    """'My Song.mp3' -> 'My Song', or the artist and title given by hand"""
     try:
         song = _project_summary(PROJECTS_DIR / pid / "analysis.json")
         name = " - ".join(filter(None, (song["artist"], song["title"]))) if song["title"] else Path(song["filename"]).stem
     except Exception:
         name = pid
-    return f"{re.sub(r'[<>:\"/|?*]+', '_', name)} - {suffix}"
+    return re.sub(r'[<>:"/|?*]+', "_", name)
+
+
+def _download_name(pid: str, suffix: str) -> str:
+    """'My Song.mp3' + 'bass.wav' -> 'My Song - bass.wav'"""
+    return f"{_file_name_of(pid)} - {suffix}"
 
 
 @app.get("/api/projects/{project_id}/audio/{stem_name}")
@@ -798,6 +816,100 @@ def api_export_lrc(project_id: str):
     return FileResponse(str(lrc), media_type="text/plain; charset=utf-8", filename=_download_name(pid, "lyrics.lrc"))
 
 
+@app.post("/api/backup")
+def api_backup(songs: str = Form("[]"), settings: str = Form("{}")):
+    """One file with the given songs (JSON list of ids; empty: all). A form post, so the browser streams it to disk."""
+    try:
+        wanted, remembered = json.loads(songs), json.loads(settings)
+        ids = [_safe_id(str(pid)) for pid in wanted] or [p["id"] for p in api_list_projects()["projects"]]
+        assert isinstance(remembered, dict)
+    except (ValueError, TypeError, AssertionError) as e:
+        raise HTTPException(status_code=400, detail="Bad request") from e
+    if not ids or not all((PROJECTS_DIR / pid / "analysis.json").exists() for pid in ids):
+        raise HTTPException(status_code=404, detail="Project not found")
+    for pid in ids:
+        data = json.loads((PROJECTS_DIR / pid / "analysis.json").read_text(encoding="utf-8"))
+        if not all(stem_file(PROJECTS_DIR / pid / "stems", s).exists() for s in data["stems"]):
+            raise HTTPException(status_code=409, detail=f"Saved audio is missing: {_file_name_of(pid)}")
+    library = _read_folders()
+    names = {f["id"]: f["name"] for f in library["folders"]}
+    entries = [
+        {"id": pid, "folder": names.get(library["songs"].get(pid)), "settings": clean_settings(remembered.get(pid))}
+        for pid in ids
+    ]
+    name = _file_name_of(ids[0]) if wanted and len(ids) == 1 else f"StemVision {time.strftime('%Y-%m-%d')}"
+    return StreamingResponse(
+        write_backup(PROJECTS_DIR, entries), media_type="application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=utf-8''{quote(name + '.stemvision')}"},
+    )
+
+
+def _uploaded_backup(token: str) -> Path:
+    path = PROJECTS_DIR / f".restore-{token}"
+    if not re.fullmatch(r"[0-9a-f]{12}", token) or not path.is_file():
+        raise HTTPException(status_code=404, detail="Choose the backup file again")
+    return path
+
+
+@app.post("/api/restore")
+def api_open_backup(file: UploadFile = File(...)):
+    """First step: takes the file and tells what is in it. Nothing is restored yet."""
+    token = uuid.uuid4().hex[:12]
+    path = PROJECTS_DIR / f".restore-{token}"
+    try:
+        with open(path, "wb") as f:
+            shutil.copyfileobj(file.file, f, 1024 * 1024)
+        songs = read_backup(path)
+        if unpacked_size(path) * 1.05 > shutil.disk_usage(PROJECTS_DIR).free:
+            raise HTTPException(status_code=507, detail="Not enough disk space")
+    except BaseException as e:
+        path.unlink(missing_ok=True)
+        if isinstance(e, BackupError):
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        raise
+    return {"token": token, "songs": [{**s, "exists": (PROJECTS_DIR / s["id"]).exists()} for s in songs]}
+
+
+class RestoreChoice(BaseModel):
+    copies: bool = False  # songs that are here already: add a second copy, or leave them out
+
+
+@app.post("/api/restore/{token}")
+def api_restore(token: str, choice: RestoreChoice):
+    """Second step: adds the songs. One that is in the library already is never changed."""
+    path = _uploaded_backup(token)
+    restored, skipped, failed = [], 0, []
+    try:
+        for i, song in enumerate(read_backup(path)):
+            new_id = song["id"]
+            if (PROJECTS_DIR / new_id).exists():
+                if not choice.copies:
+                    skipped += 1
+                    continue
+                new_id = uuid.uuid4().hex[:12]
+            try:
+                restore_song(path, song["id"], new_id, PROJECTS_DIR / f".restore-{token}-{i}", PROJECTS_DIR / new_id)
+            except Exception as e:
+                print(f"[Not restored: {song['filename']}]: {e}")
+                failed.append(song["title"] or song["filename"])
+                continue
+            restored.append({"id": new_id, "settings": song["settings"]})
+            if song["folder"]:
+                try:
+                    _put_in_named_folder(new_id, song["folder"])
+                except Exception as e:  # the song itself is there
+                    print(f"[{new_id} restored outside of its folder]: {e}")
+    finally:
+        path.unlink(missing_ok=True)
+    return {"songs": restored, "skipped": skipped, "failed": failed}
+
+
+@app.delete("/api/restore/{token}")
+def api_cancel_restore(token: str):
+    _uploaded_backup(token).unlink(missing_ok=True)
+    return {"cancelled": token}
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -810,6 +922,9 @@ if __name__ == "__main__":
                 f"\n  StemVision cannot start: port {PORT} is already in use, most likely by StemVision itself.\n"
                 "  Close its other window (or press Ctrl+C there), then start it again.\n"
             )
+
+    for left in PROJECTS_DIR.glob(".restore-*"):  # from a restore that was never finished
+        shutil.rmtree(left, ignore_errors=True) if left.is_dir() else left.unlink(missing_ok=True)
 
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="info"))
     if "--open" in sys.argv:

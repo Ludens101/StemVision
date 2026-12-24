@@ -47,7 +47,7 @@
   <main class="empty" id="empty" hidden>
     <h1 data-t="emptyTitle"></h1>
     <p data-t="emptyText"></p>
-    <button class="btn lit big" id="emptyBtn" data-t="chooseSong"></button>
+    <div class="row"><button class="btn lit big" id="emptyBtn" data-t="chooseSong"></button><button class="btn big" id="emptyRestoreBtn" data-t="restore"></button></div>
   </main>
 
   <main class="studio" id="studio" hidden>
@@ -165,6 +165,8 @@
     <input type="search" id="search" data-t-placeholder="search" />
     <div class="songs" id="songs"></div>
     <div class="disk"><span id="diskUse"></span><button class="btn" id="shrinkBtn" aria-haspopup="dialog" data-t="shrink"></button></div>
+    <div class="library-add"><button class="btn" id="backupAllBtn" data-t="backupAll"></button><button class="btn" id="restoreBtn" data-t="restore"></button></div>
+    <input type="file" id="restoreFile" accept=".stemvision" hidden />
   </dialog>
 
   <dialog id="newDlg">
@@ -286,6 +288,13 @@
     <p class="hint" id="moveSong"></p>
     <div class="choices" id="moveChoices"></div>
   </dialog>
+
+  <dialog id="restoreDlg">
+    <div class="dlg-head"><h2 data-t="restore"></h2><button class="btn" data-close data-t="cancel"></button></div>
+    <p id="restoreText"></p>
+    <div class="dlg-foot"><button class="btn" id="restoreCopies" data-t="restoreCopies"></button><button class="btn lit" id="restoreMissing"></button></div>
+  </dialog>
+  <iframe name="backupFrame" id="backupFrame" title="" hidden></iframe>
 
   <dialog id="shrinkDlg">
     <div class="dlg-head"><h2 data-t="shrink"></h2><button class="btn" data-close data-t="cancel"></button></div>

@@ -129,7 +129,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 .editbar .btn.strong, .editbar .btn.strong:hover { background: var(--ink); border-color: var(--ink); color: var(--page); }
 .editbar .seg button { min-width: 34px; }
 .page:focus-visible { outline: none; }
-#againText, #shrinkText { margin: 14px 0 18px; }
+#againText, #shrinkText, #restoreText { margin: 14px 0 18px; }
 #editWhat { min-width: 21ch; }
 #editTools { flex-wrap: wrap; gap: 8px 12px; }
 #undo, #redo { font-size: 18px; padding: 0 10px; }

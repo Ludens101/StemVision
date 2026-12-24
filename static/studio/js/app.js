@@ -232,6 +232,7 @@ function showExports() {
     quantOf(part).length && h('button', { className: 'btn', onclick: () => downloadScore([part]) }, t('exXml', name)),
     h('button', { className: 'btn', onclick: () => downloadScore(parts) }, t('exXmlAll')),
     project.lyrics?.length && h('a', { className: 'btn', href: `${file}/lrc`, download: '' }, t('exLrc')),
+    h('button', { className: 'btn', onclick: () => backUp([project.id]) }, t('backupSong')),
   ].filter(Boolean));
 }
 
@@ -1073,7 +1074,7 @@ function songRow(s) {
   const row = h('div', { className: `song-row${s.id === project?.id ? ' current' : ''}`, draggable: folders.length > 0 },
     h('button', { className: 'open', title: s.filename, onclick: () => { $('libraryDlg').close(); openProject(s.id); } },
       h('strong', {}, name),
-      h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name, megabytes(s.size)].filter(Boolean).join(' · '))),
+      h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name, megabytes(s.size), s.copy && t('copyMark')].filter(Boolean).join(' · '))),
     rowActions(name, () => deleteSong(s.id), t('delSure'), [
       h('button', { className: 'btn', title: t('moveTo'), 'aria-label': `${t('moveTo')}: ${name}`, onclick: () => openMove(s) }, h('span', { className: 'icon-folder' })),
       h('button', { className: 'btn', 'aria-label': `${t('rename')}: ${name}`, onclick: () => openName(s) }, t('renameShort')),
@@ -1114,6 +1115,7 @@ function showSongs() {
   $('songs').replaceChildren(...groups, takesSongs(h('section', { className: 'loose' }, ...loose), null));
   const total = (key) => songs.reduce((n, s) => n + s[key], 0), free = total('can_free');
   $('diskUse').textContent = songs.length ? t('diskUse', { size: megabytes(total('size')) }) : '';
+  $('backupAllBtn').hidden = !songs.length;
   $('shrinkBtn').hidden = !free || [...jobs.values()].some((j) => j.kind === 'shrink');
   $('shrinkText').textContent = t('shrinkText', { size: megabytes(free) });
   if (!found.length && (q || !folders.length)) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
@@ -1219,6 +1221,7 @@ const jobs = new Map(); // id -> { name, message, progress, failed, el }
 let file = null;
 function chooseFile(f) { file = f || null; $('fileName').textContent = file ? file.name : t('pickFile'); $('startBtn').disabled = !file; }
 function openNew(f) {
+  if (isBackup(f)) { restore(f); return; }
   chooseFile(f); $('file').value = '';
   if ($('newDlg').open) return;
   $('newFolder').replaceChildren(h('option', { value: '' }, t('folderNone')), ...folders.map((x) => h('option', { value: x.id }, x.name)));
@@ -1250,23 +1253,30 @@ function showJob(id, change) {
 function dropJob(id) { jobs.get(id)?.el?.remove(); jobs.delete(id); }
 
 function analyze(f) {
-  const id = `upload-${Date.now()}`, form = new FormData(), xhr = new XMLHttpRequest();
+  const form = new FormData();
   const options = {
     demucs_model: $('newForm').elements.demucs.value, whisper_model: $('whisper').value, language: $('sungIn').value,
     use_gpu: $('gpu').checked && !$('gpu').disabled, ui_lang: lang, folder: $('newFolder').value,
   };
   for (const [k, v] of Object.entries(options)) form.append(k, v);
   form.append('file', f);
-  jobs.set(id, { name: f.name, cancel: () => { xhr.abort(); dropJob(id); } });
+  upload('/api/analyze', form, f.name, ({ job_id }) => trackJob({ job_id, filename: f.name }));
+}
+/** Sends a file with its progress shown like that of a job, then calls done(answer). */
+function upload(path, form, name, done) {
+  const id = `upload-${Date.now()}`, xhr = new XMLHttpRequest();
+  jobs.set(id, { name, cancel: () => { xhr.abort(); dropJob(id); } });
   showJob(id, { message: t('uploading', { n: 0 }), progress: 0 });
-  xhr.upload.onprogress = (e) => showJob(id, { message: t('uploading', { n: Math.round((e.loaded / e.total) * 100) }) });
+  xhr.upload.onprogress = (e) => showJob(id, { message: e.loaded < e.total ? t('uploading', { n: Math.round((e.loaded / e.total) * 100) }) : t('opening') });
   xhr.onerror = () => showJob(id, { failed: true, message: t('offline') });
   xhr.onload = () => {
-    if (xhr.status !== 200) { showJob(id, { failed: true, message: t('failed', { msg: `HTTP ${xhr.status}` }) }); return; }
+    let answer = {};
+    try { answer = JSON.parse(xhr.responseText); } catch { /* not from our server code */ }
+    if (xhr.status !== 200) { showJob(id, { failed: true, message: t(path === '/api/analyze' ? 'failed' : 'error', { msg: typeof answer.detail === 'string' ? answer.detail : `HTTP ${xhr.status}` }) }); return; }
     dropJob(id);
-    trackJob({ job_id: JSON.parse(xhr.responseText).job_id, filename: f.name });
+    done(answer);
   };
-  xhr.open('POST', '/api/analyze');
+  xhr.open('POST', path);
   xhr.send(form);
 }
 
@@ -1295,6 +1305,60 @@ function trackJob({ job_id: id, filename: name, kind, project_id }) {
     } else { showJob(id, { message: job.message, progress: job.progress }); setTimeout(poll, 700); }
   };
   poll();
+}
+
+// ---------------------------------------------------------------- backups
+
+const isBackup = (f) => /\.stemvision$/i.test(f?.name || '');
+/** Downloads songs as one file; an empty list means all. */
+async function backUp(ids) {
+  $('exportMenu').open = false;
+  await saving;
+  if (unsaved.size) { toast(t('eSaveFailed', { msg: saveError })); return; } // it would miss the latest edits
+  // A form post goes straight to disk, however large the file is. Only an error message lands in the frame.
+  $('backupFrame').onload = () => {
+    const text = $('backupFrame').contentDocument?.body?.textContent;
+    if (!text) return;
+    let msg = text;
+    try { msg = JSON.parse(text).detail; } catch { /* plain text */ }
+    toast(t('error', { msg }));
+  };
+  const form = h('form', { method: 'post', action: '/api/backup', target: 'backupFrame', hidden: true },
+    h('input', { name: 'songs', value: JSON.stringify(ids) }), h('input', { name: 'settings', value: JSON.stringify(prefs.songs) }));
+  document.body.append(form);
+  form.submit();
+  form.remove();
+  toast(t('backupMaking'));
+}
+function restore(f) {
+  $('libraryDlg').close(); // the progress shows on the main page
+  const form = new FormData();
+  form.append('file', f);
+  upload('/api/restore', form, f.name, ({ token, songs: inside }) => {
+    const here = inside.filter((s) => s.exists).length;
+    if (!here) { addRestored(token, false); return; }
+    let chosen = false;
+    const choose = (copies) => () => { chosen = true; $('restoreDlg').close(); addRestored(token, copies); };
+    $('restoreText').textContent = t('restoreText', { n: here, all: inside.length });
+    $('restoreMissing').textContent = t(here < inside.length ? 'restoreMissing' : 'restoreNone');
+    $('restoreMissing').onclick = here < inside.length ? choose(false) : () => $('restoreDlg').close();
+    $('restoreCopies').onclick = choose(true);
+    $('restoreDlg').onclose = () => { if (!chosen) api(`/api/restore/${token}`, { method: 'DELETE' }).catch(() => {}); };
+    $('restoreDlg').showModal();
+  });
+}
+async function addRestored(token, copies) {
+  toast(t('restoring'));
+  try {
+    const { songs: added, failed } = await postJson(`/api/restore/${token}`, { copies });
+    for (const s of added) if (Object.keys(s.settings).length) prefs.songs[s.id] = s.settings;
+    savePrefs();
+    await loadSongs();
+    if (failed.length) toast(t('restoreFailed', { names: failed.join(', ') }));
+    else if (!added.length) toast(t('restoredNone'));
+    else toast(t('restored', { n: added.length }), t('open'), () => openProject(added[0].id));
+    if (added.length && !project) openProject(added[0].id);
+  } catch (err) { toast(t('error', { msg: err.message })); }
 }
 
 // ---------------------------------------------------------------- lyrics editor
@@ -1386,7 +1450,10 @@ function refreshSong() { readSong(); drawRuler(); showLoop(); showPart(); }
 $('songBtn').onclick = $('libraryBtn').onclick = openLibrary;
 $('search').oninput = showSongs;
 $('newBtn').onclick = $('emptyBtn').onclick = () => openNew(null);
-$('file').onchange = (e) => chooseFile(e.target.files[0]);
+$('file').onchange = (e) => { const f = e.target.files[0]; if (isBackup(f)) { $('newDlg').close(); restore(f); } else chooseFile(f); };
+$('backupAllBtn').onclick = () => backUp([]);
+$('restoreBtn').onclick = $('emptyRestoreBtn').onclick = () => $('restoreFile').click();
+$('restoreFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restore(f); };
 $('newForm').onsubmit = () => { $('libraryDlg').close(); analyze(file); }; // the progress shows on the main page
 $('librarySongBtn').onclick = () => openNew(null);
 $('folderBtn').onclick = () => openFolder(null);

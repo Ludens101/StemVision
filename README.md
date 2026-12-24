@@ -18,6 +18,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Transpose**: up to 7 semitones up or down. Sound, notes, TAB, chords, MIDI, MusicXML and backing tracks all move; drums keep their sound and the saved song keeps its key.
 - **Speed trainer**: repeats a loop and plays it a little faster each time, for example from 60% to 100% in steps of 5%.
 - **Sections**: name the verse, chorus or solo, then jump there or loop it with a click.
+- **Backups**: save one song (*Download → Back up this song*) or all of them (*Library*) as a `.stemvision` file with the audio and everything you edited, and restore it here or on another computer. Restoring only adds songs, it never changes one you have.
 - **Folders**: sort songs into folders in the *Library*. Drag a song onto a folder or use the button next to it; deleting a folder keeps its songs.
 - **Song names**: give a song a proper title and artist in the *Library*; downloads use them too.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
@@ -131,6 +132,7 @@ Open **http://127.0.0.1:8000** in your browser.
 StemVision/
 ├── server.py            # FastAPI backend, REST API, audio/MIDI/LRC streaming & export
 ├── pipeline.py          # Local AI pipeline (Demucs, Basic Pitch ONNX, Faster-Whisper, Drums, Chords)
+├── backup.py            # Backup files: writing, checking and restoring them
 ├── backing.py           # Backing tracks: mixing, speed change without pitch change, metronome click
 ├── static/
 │   ├── studio/          # Current UI, plain HTML/CSS/JS modules, no build step

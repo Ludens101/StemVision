@@ -1,17 +1,19 @@
 """Run with: .venv\\Scripts\\python.exe -m unittest discover tests"""
+import asyncio
 import io
 import json
 import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import pretty_midi
 import soundfile as sf
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backing
@@ -383,6 +385,101 @@ class Projects(unittest.TestCase):
         with self.assertRaises(ValueError):  # and that file is not overwritten
             server.api_create_folder(server.FolderName(name="Rock"))
         self.assertEqual((self.dir / "folders.json").read_text(encoding="utf-8"), "{broken")
+
+    def full_song(self, pid="aaaa"):
+        """A song with audio (one part still WAV), edits, a name and a folder."""
+        folder = self.dir / pid / "stems"
+        folder.mkdir()
+        rng = np.random.default_rng(2)
+        audio = {n: rng.integers(-9000, 9000, (SR, 2), dtype=np.int16) for n in ("bass", "drums")}
+        sf.write(str(folder / "bass.wav"), audio["bass"], SR, subtype="PCM_16")
+        sf.write(str(folder / "drums.flac"), audio["drums"], SR, subtype="PCM_16")
+        note = {"midi": 40, "note": "E2", "start": 0.1, "end": 0.5, "velocity": 90, "edited": True, "string": 2}
+        data = {
+            "id": pid, "filename": "Пісня: 1.mp3", "created_at": "2026-01-01", "duration": 1.0, "bpm": 100.0, "key": "E minor",
+            "beats": [], "stems": ["bass", "drums"], "notes": {"bass": [note]}, "drums": {"kick": [0.2]}, "edited_parts": ["bass"],
+            "chords": [{"chord": "E5", "start": 0, "end": 1}], "sections": [{"start": 0, "name": "Вступ"}], "title": "Назва",
+            "lyrics": [{"start": 0.1, "end": 0.6, "text": "ля ля", "words": []}], "midi_files": ["bass", "drums"],
+        }
+        (self.dir / pid / "analysis.json").write_text(json.dumps(data), encoding="utf-8")
+        server._put_in_named_folder(pid, "Рок")
+        return data, audio
+
+    def back_up(self, ids=(), **settings):
+        reply = server.api_backup(json.dumps(list(ids)), json.dumps(settings))
+
+        async def collect():
+            return b"".join([part async for part in reply.body_iterator])
+
+        return asyncio.run(collect())
+
+    def open_backup(self, content):
+        return server.api_open_backup(UploadFile(io.BytesIO(content), filename="x.stemvision"))
+
+    def test_backup_brings_back_everything(self):
+        data, audio = self.full_song()
+        file = self.back_up(["aaaa"], aaaa={"perBar": 3, "phase": 2, "shift": -2, "junk": 1})
+        server.api_delete_project("aaaa")
+        server.api_delete_folder(server._read_folders()["folders"][0]["id"])
+        opened = self.open_backup(file)
+        self.assertEqual([(s["id"], s["title"], s["exists"]) for s in opened["songs"]], [("aaaa", "Назва", False)])
+        done = server.api_restore(opened["token"], server.RestoreChoice())
+        self.assertEqual(done, {"songs": [{"id": "aaaa", "settings": {"perBar": 3, "phase": 2, "shift": -2}}], "skipped": 0, "failed": []})
+        self.assertEqual(json.loads((self.dir / "aaaa" / "analysis.json").read_text(encoding="utf-8")), {**data, "copy": False})
+        for part, y in audio.items():
+            np.testing.assert_array_equal(sf.read(str(self.dir / "aaaa" / "stems" / f"{part}.flac"), dtype="int16")[0], y)
+        self.assertTrue((self.dir / "aaaa" / "midi" / "bass.mid").exists())
+        self.assertIn("ля ля", (self.dir / "aaaa" / "lyrics.lrc").read_text(encoding="utf-8"))
+        self.assertEqual(server._read_folders()["folders"][0]["name"], "Рок")
+        self.assertIsNotNone(self.folder_of("aaaa"))
+        self.assertEqual(list(self.dir.glob(".restore*")), [])
+
+    def test_restoring_never_changes_a_song_that_is_there(self):
+        self.full_song()
+        file = self.back_up(["aaaa"])
+        server.api_rename("aaaa", server.SongName(title="Newer"))
+        now = (self.dir / "aaaa" / "analysis.json").read_bytes()
+        opened = self.open_backup(file)
+        self.assertTrue(opened["songs"][0]["exists"])
+        self.assertEqual(server.api_restore(opened["token"], server.RestoreChoice())["skipped"], 1)
+        self.assertEqual(sorted(self.ids()), ["aaaa", "bbbb"])
+        copy = server.api_restore(self.open_backup(file)["token"], server.RestoreChoice(copies=True))["songs"][0]["id"]
+        songs = {p["id"]: p for p in server.api_list_projects()["projects"]}
+        self.assertEqual((songs[copy]["title"], songs[copy]["copy"], songs["aaaa"]["copy"]), ("Назва", True, False))
+        self.assertEqual((self.dir / "aaaa" / "analysis.json").read_bytes(), now)
+        token = self.open_backup(file)["token"]
+        server.api_cancel_restore(token)
+        with self.assertRaises(HTTPException):
+            server.api_restore(token, server.RestoreChoice())
+
+    def test_bad_backups_add_nothing(self):
+        self.full_song()
+        file = self.back_up(["aaaa"])
+        server.api_delete_project("aaaa")
+        files = {i.filename: i for i in zipfile.ZipFile(io.BytesIO(file)).infolist()}
+
+        def changed(**new):
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(file)) as old, zipfile.ZipFile(out, "w") as z:
+                for name in files:
+                    z.writestr(name, new.get(name.rsplit("/")[-1].split(".")[0], old.read(name)))
+                z.writestr("../evil.txt", "x")
+            return out.getvalue()
+
+        head = lambda **kw: json.dumps({"format": 1, "songs": [{"id": "aaaa"}], **kw})
+        for bad in (b"not a zip", file[: len(file) // 2], changed(stemvision=head(songs=[{"id": "../x"}])), changed(stemvision=head(songs=[])),
+                    changed(stemvision=head(format=2)), changed(analysis='{"stems": ["../../x"]}'), changed(analysis='{"bpm": NaN}')):
+            with self.assertRaises(HTTPException) as caught:
+                self.open_backup(bad)
+            self.assertEqual(caught.exception.status_code, 400)
+        at = file.index(b"fLaC") + 5000  # one damaged byte inside the audio
+        broken = file[:at] + bytes([file[at] ^ 255]) + file[at + 1:]
+        for content in (broken, changed(bass=b"no audio")):
+            done = server.api_restore(self.open_backup(content)["token"], server.RestoreChoice())
+            self.assertEqual((done["songs"], done["failed"]), ([], ["Назва"]))
+        self.assertEqual(self.ids(), ["bbbb"])
+        self.assertEqual(list(self.dir.glob(".restore*")), [])
+        self.assertFalse((self.dir.parent / "evil.txt").exists())
 
     def test_sections_are_saved_in_order(self):
         rows = [server.Section(start=20, name="Chorus"), server.Section(start=0, name="Intro")]
