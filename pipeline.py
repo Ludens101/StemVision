@@ -814,11 +814,136 @@ def find_cymbals(S: np.ndarray, freqs: np.ndarray, sr: int, hop: int, onsets: Li
     return found
 
 
+def _valley(values: np.ndarray, low: float, high: float, default: float) -> float:
+    """The emptiest place between two heaps of values, looked for from low to high. default when there is only one heap."""
+    if len(values) < 12:
+        return default
+    count, edges = np.histogram(np.clip(values, low - 12, high + 12), np.arange(low - 12, high + 13, 1.0))
+    count = np.convolve(count, [0.1, 0.2, 0.4, 0.2, 0.1], "same")
+    middle = (edges[:-1] + edges[1:]) / 2
+    depth = np.full(len(count), -1.0)
+    for i in np.flatnonzero((middle >= low) & (middle <= high)):
+        smaller = min(count[:i + 1].max(), count[i:].max())
+        if smaller >= max(1.2, 0.02 * len(values)):
+            depth[i] = 1 - count[i] / smaller
+    if depth.max() < 0.5:
+        return default
+    return float(np.median(middle[depth >= depth.max() - 0.02]))
+
+
+def _low_tones(y: np.ndarray, sr: int, times: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Spectrum below 1.4 kHz (dB) just after the click of each hit and just before the hit: frequencies, after, before."""
+    from scipy.signal import resample_poly
+
+    low, rate, size = resample_poly(y, 1, 16), sr / 16, 1024
+
+    def _level(start: float, stop: float) -> np.ndarray:
+        part = low[max(0, int(start * rate)):max(0, int(stop * rate))]
+        if len(part) <= 8:
+            return np.full(size // 2 + 1, -120.0)
+        return 20 * np.log10(np.abs(np.fft.rfft(part * np.hanning(len(part)), size)) / len(part) * 2 + 1e-6)
+
+    following = np.append(times[1:], len(y) / sr)
+    after = [_level(t + 0.018, t + 0.018 + min(0.11, max(0.05, n - t - 0.02))) for t, n in zip(times, following)]
+    before = [_level(t - 0.075, t - 0.008) for t in times]
+    return np.fft.rfftfreq(size, 1 / rate), np.array(after), np.array(before)
+
+
+def find_drums(y: np.ndarray, S: np.ndarray, freqs: np.ndarray, sr: int, hop: int, onsets: List[int]) -> Dict[str, List[float]]:
+    """
+    Tells kick, snare and toms apart, with limits found anew for the drums of each song.
+      kick:  lots of energy below 100 Hz
+      snare: the wires still hiss when the click is over, or a quieter hit with the tone of the clear snares
+      toms:  a tone above that of the kick which a usual kick of this song does not have
+    S: magnitude spectrogram; onsets: frames of all hits.
+    """
+    found: Dict[str, List[float]] = {"kick": [], "snare": [], "toms": []}
+    on = np.array(sorted(onsets), dtype=int)
+    count = S.shape[1]
+    if not len(on) or np.abs(y).max() < 1e-3:
+        return found
+
+    def _band(low: float, high: float) -> Tuple[np.ndarray, float]:
+        level = 10 * np.log10((S[(freqs >= low) & (freqs < high)] ** 2).sum(axis=0) + 1e-9)
+        top = float(np.percentile(level, 99.5))
+        return level - top, top
+
+    (hiss, hiss_top), (sub, sub_top), (body, body_top) = _band(800, 2500), _band(35, 100), _band(110, 260)
+
+    def _around(level: np.ndarray, start, stop, pick) -> np.ndarray:
+        a, b = (np.round((np.broadcast_to(x, len(on)) * sr / hop)).astype(int) for x in (start, stop))
+        first = np.clip(on + a, 0, count - 1)
+        return np.array([pick(level[i:max(i + 1, min(count, j + 1))]) for i, j in zip(first, on + b)], dtype=float)
+
+    gap = np.diff(np.append(on, count)) * hop / sr
+    tail = _around(hiss, 0.028, np.clip(gap - 0.012, 0.045, 0.075), np.median)
+    tail_rise = tail - _around(hiss, -0.05, -0.015, np.median)
+    fades = (gap <= 0.25) | (tail - _around(hiss, 0.17, 0.24, np.median) >= 3)  # a crash would go on
+    sub_peak, body_peak = _around(sub, 0, 0.05, np.max), _around(body, 0, 0.05, np.max)
+    sub_rise = sub_peak - _around(sub, -0.05, -0.015, np.median)
+    body_rise = body_peak - _around(body, -0.05, -0.015, np.median)
+    body_over_sub = body_peak + body_top - sub_peak - sub_top
+    hiss_over_body = tail + hiss_top - body_peak - body_top
+
+    fq, tone, tone_before = _low_tones(y, sr, on * hop / sr)
+    snare_range = (fq >= 120) & (fq <= 290)
+    pitch = fq[snare_range][tone[:, snare_range].argmax(axis=1)]
+
+    kick = (sub_peak >= _valley(sub_peak, -22, -7, -12)) & (sub_rise >= 5)
+
+    # Snares without a kick are the clear ones. They tell how this snare sounds
+    other = ~kick & (body_peak > -26) & (body_rise >= 5)
+    limit = _valley(hiss_over_body[other], -34, -14, -24)
+    alone = other & (hiss_over_body >= limit) & (tail > -32)
+    snare_pitch = float(np.median(pitch[alone])) if alone.sum() >= 5 else 0.0
+    same_pitch = np.abs(pitch - snare_pitch) <= 0.07 * snare_pitch
+    alone |= other & same_pitch & (hiss_over_body >= limit - 10) & (tail_rise >= 3) & (body_peak >= -14)
+    alone |= other & (tail >= -20) & (tail_rise >= 8) & (hiss_over_body >= -31)
+    usual = float(np.percentile(tail[alone], 15)) if alone.sum() >= 5 else -14.0
+    hissing = _valley(tail[kick & (tail_rise >= 5)], max(-28, usual - 10), min(-8, usual + 3), usual - 3)
+    snare = np.where(kick, (tail >= hissing) & (tail_rise >= 5), alone & (tail_rise >= 3)) & fades & (body_peak > -26)
+
+    # What the kick of this song sounds like by itself, so that its overtones are not taken for a tom
+    whole = (fq > 38) & (fq < 270)
+    loudest = tone[:, whole].max(axis=1)
+    clean = kick & ~snare
+    kick_pitch, allowed, kick_balance = 60.0, np.full(len(fq), -7.0), 0.0
+    if clean.sum() >= 6:
+        lows = (fq >= 38) & (fq <= 95)
+        kick_pitch = float(np.median(fq[lows][tone[clean][:, lows].argmax(axis=1)]))
+    base = tone[:, np.abs(fq - kick_pitch) <= 5].max(axis=1)
+    if clean.sum() >= 6:
+        kick &= base >= np.median(base[clean]) - 12  # a low tom reaches below 100 Hz too, but lacks the tone of the kick
+        clean &= kick
+        shape = tone[clean] - base[clean][:, None]
+        allowed = np.maximum(np.median(shape, axis=0) + 7, np.percentile(shape, 85, axis=0) + 2)
+        kick_balance = float(np.median(body_over_sub[clean]))
+    range_ = (fq >= 76) & (fq <= 270) & (fq > kick_pitch * 1.22)
+    t = tone[:, range_]
+    stands_out = (
+        (t > base[:, None] + allowed[range_])
+        & (t > np.percentile(loudest, 95) - 17)
+        & (t >= loudest[:, None] - np.where(kick, 5, 9)[:, None])
+        & (t - tone_before[:, range_] >= np.where(kick, 9, 5)[:, None])  # not the last hit still ringing
+    ).any(axis=1)
+    clear = ((t - base[:, None] - allowed[range_] >= 8) & (t >= loudest[:, None] - 4) & (t - tone_before[:, range_] >= 12)).any(axis=1)
+    tom = ~snare & stands_out & (body_rise >= 3) & (~kick | clear | (body_over_sub >= kick_balance + 5))
+    as_snare = tom & ~kick & same_pitch & (snare_pitch > 0)
+    snare, tom = snare | as_snare, tom & ~as_snare
+    kick &= ~(tom & (loudest - base > 7))  # a low tom, no kick under it
+
+    for i, *hit in zip(on, kick, snare, tom):
+        time = round(float(i * hop / sr), 3)
+        for piece, yes in zip(found, hit):
+            if yes and (not found[piece] or time - found[piece][-1] >= 0.06):
+                found[piece].append(time)
+    return found
+
+
 def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float, float, List[float]]:
     """
-    Unified onset detection + multi-label acoustic classification on isolated Demucs drums.
-    Prevents double-kick resonance echoes, vertically aligns simultaneous hits,
-    and distinguishes Floor/Rack Toms from Snare (using snare shell 210-700Hz + wire 1.4-5.2kHz).
+    Hits of every drum from the separated drum track, with the tempo and beats of the song.
+    Finds the moments of all hits first, then what was struck there (find_drums, find_cymbals).
     """
     import librosa
 
@@ -846,16 +971,8 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
     # Pulse offset within one beat, for the constant grid of the old UI
     first_beat = round(beats[0] % (60.0 / bpm), 3) if beats else 0.0
 
-    # 5 physically grounded acoustic bands
-    def band_mean(lo: float, hi: float) -> np.ndarray:
-        m = (freqs >= lo) & (freqs <= hi)
-        return S[m].mean(axis=0) if np.any(m) else np.zeros(n_frames, dtype=np.float32)
-
-    sub = band_mean(35, 105)        # Kick fundamental
-    tom = band_mean(115, 225)       # Floor/Rack Tom body (above kick sub)
-    sn_body = band_mean(215, 720)   # Snare shell fundamental
-    sn_wire = band_mean(1400, 5200) # Snare wire crack / snap
-    cym = band_mean(6200, 15500)    # Hi-hat / Crash shimmer
+    band = (freqs >= 6200) & (freqs <= 15500)
+    cym = S[band].mean(axis=0)  # cymbal shimmer
 
     # High-frequency onset envelope catches quiet hi-hat solos (e.g. hi-hat count-ins)
     cym_flux_env = np.maximum(0.0, np.diff(cym, prepend=cym[:1]))
@@ -886,94 +1003,9 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
     if not unified_frames:
         return {piece: [] for piece in DRUM_MIDI}, round(bpm, 1), first_beat, beats
 
-    # Extract per-onset attack energy & pre-hit flux across all detected hits
-    feats = []
-    for f in unified_frames:
-        a0, a1 = max(0, f - 1), min(n_frames, f + 5)  # ~35ms attack window
-        p0, p1 = max(0, f - 7), max(1, f - 2)          # preceding 30ms baseline
-        es = float(sub[a0:a1].max())
-        et = float(tom[a0:a1].max())
-        esb = float(sn_body[a0:a1].max())
-        esw = float(sn_wire[a0:a1].max())
-
-        fs = max(0.0, es - float(sub[p0:p1].mean()))
-        ft = max(0.0, et - float(tom[p0:p1].mean()))
-        fsb = max(0.0, esb - float(sn_body[p0:p1].mean()))
-        t_sec = round(float(librosa.frames_to_time(f, sr=sr, hop_length=hop)), 3)
-        feats.append((t_sec, es, et, esb, esw, fs, ft, fsb))
-
-    arr_es = np.array([x[1] for x in feats])
-    arr_et = np.array([x[2] for x in feats])
-    arr_esb = np.array([x[3] for x in feats])
-    arr_esw = np.array([x[4] for x in feats])
-    arr_fs = np.array([x[5] for x in feats])
-    arr_ft = np.array([x[6] for x in feats])
-    arr_fsb = np.array([x[7] for x in feats])
-
-    p_sub = float(np.percentile(arr_es, 75)) + 1e-6
-    p_sub_f = float(np.percentile(arr_fs, 75)) + 1e-6
-    p_tom = float(np.percentile(arr_et, 75)) + 1e-6
-    p_tom_f = float(np.percentile(arr_ft, 75)) + 1e-6
-    p_snb = float(np.percentile(arr_esb, 75)) + 1e-6
-    p_snb_f = float(np.percentile(arr_fsb, 75)) + 1e-6
-    p_snw = float(np.percentile(arr_esw, 75)) + 1e-6
-
-    kick_times: List[float] = []
-    snare_times: List[float] = []
-    tom_times: List[float] = []
-
-    for (t_sec, es, et, esb, esw, fs, ft, fsb) in feats:
-        # 1. KICK: strong sub energy + sharp sub attack, not snare bleed, min 135ms refractory period
-        is_kick = (
-            es >= p_sub * 0.30
-            and fs >= p_sub_f * 0.24
-            and es >= esb * 1.8
-            and (not kick_times or (t_sec - kick_times[-1]) >= 0.135)
-        )
-
-        # 2. SNARE: distinct snare body (215-720Hz) + snare wire crack (1.4-5.2kHz),
-        #    with strong ratio over sub/tom so Floor Tom + Kick doesn't trigger false Snare
-        snb_over_sub = esb / (es + 1e-5)
-        snw_over_tom = esw / (et + 1e-5)
-        is_pure_snare = (
-            esb >= p_snb * 0.42
-            and fsb >= p_snb_f * 0.30
-            and esw >= p_snw * 0.38
-            and (snb_over_sub >= 0.14 or snw_over_tom >= 0.095)
-        )
-        # Also catch snare layered with kick (like Verse 2nd half where sn_body jumps sharply)
-        is_layered_snare = (
-            esb >= p_snb * 0.62
-            and fsb >= p_snb_f * 0.40
-            and esw >= p_snw * 0.48
-            and snb_over_sub >= 0.105
-        )
-        is_snare = (is_pure_snare or is_layered_snare) and (not snare_times or (t_sec - snare_times[-1]) >= 0.115)
-
-        # 3. TOMS (Floor/Rack Tom): strong 115-225Hz tom resonance without dominant snare body
-        is_tom = (
-            not is_snare
-            and et >= p_tom * 0.48
-            and ft >= p_tom_f * 0.36
-            and (et / (esb + 1e-5) >= 3.0)
-            and (not is_kick or (et / (es + 1e-5) >= 0.32))
-            and (not tom_times or (t_sec - tom_times[-1]) >= 0.13)
-        )
-
-        if is_kick:
-            kick_times.append(t_sec)
-        if is_snare:
-            snare_times.append(t_sec)
-        if is_tom:
-            tom_times.append(t_sec)
-
-    return {
-        "kick": kick_times,
-        "snare": snare_times,
-        "toms": tom_times,
-        # 4. CYMBALS
-        **find_cymbals(S, freqs, sr, hop, unified_frames, kick_times + snare_times + tom_times),
-    }, round(bpm, 1), first_beat, beats
+    drums = find_drums(y, S, freqs, sr, hop, unified_frames)
+    cymbals = find_cymbals(S, freqs, sr, hop, unified_frames, sorted(sum(drums.values(), [])))
+    return {**drums, **cymbals}, round(bpm, 1), first_beat, beats
 
 
 def analyze_key(stems_dir: Path, stem_names: List[str]) -> str:
@@ -1009,7 +1041,7 @@ def analyze_key(stems_dir: Path, stem_names: List[str]) -> str:
     return best_key
 
 
-CHORD_VERSION = 4  # stored with a song, so the UI can offer to update notes and chords found by an older method
+CHORD_VERSION = 5  # also in app.js; stored with a song, so the UI can offer to update notes and chords found by an older method
 CHORD_TYPES = {  # intervals, and how much better than a simpler chord it has to fit
     "": ((0, 4, 7), 0.03),
     "m": ((0, 3, 7), 0.03),

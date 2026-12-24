@@ -214,6 +214,58 @@ class Sections(unittest.TestCase):
             self.assertEqual(sections.find_sections(Path(d), {**data, "duration": 5.0}), [])
 
 
+class DrumKit(unittest.TestCase):
+    """Two made-up kits. The kicks have overtones where toms sound, and the second snare often falls on a kick."""
+
+    def play(self, kit, song):
+        x, rng = np.arange(int(SR * 1.2)) / SR, np.random.default_rng(5)
+
+        def noise(low, high):
+            spectrum, f = np.fft.rfft(rng.normal(0, 1, len(x))), np.fft.rfftfreq(len(x), 1 / SR)
+            return np.fft.irfft(spectrum * ((f > low) & (f < high)), len(x))
+
+        def drop(pitch, extra, fast):
+            return np.sin(2 * np.pi * np.cumsum(pitch + extra * np.exp(-x * fast)) / SR)
+
+        kick, snare, tom, wires = kit
+        sounds = {
+            "kick": drop(kick, 120, 40) * np.exp(-x * 11) + 0.45 * np.sin(2 * np.pi * kick * 2.2 * x) * np.exp(-x * 14) + 0.4 * noise(1000, 9000) * np.exp(-x * 250),
+            "snare": 0.6 * np.sin(2 * np.pi * snare * x) * np.exp(-x * 24) + wires * noise(700, 11000) * np.exp(-x * 18),
+            "toms": drop(tom, tom * 0.3, 25) * np.exp(-x * 8) + 0.1 * noise(800, 6000) * np.exp(-x * 150),
+        }
+        y = rng.normal(0, 0.0005, int(SR * (max(max(times) for times in song.values() if times) + 1.5)))
+        for piece, times in song.items():
+            for t in times:
+                a = int(t * SR)
+                y[a:a + len(x)] += 0.7 * rng.uniform(0.8, 1) * sounds[piece] / np.abs(sounds[piece]).max()
+        with tempfile.TemporaryDirectory() as d:
+            sf.write(f"{d}/drums.wav", y / np.abs(y).max() * 0.8, SR, subtype="PCM_16")
+            return pipeline.analyze_clean_drums(Path(d, "drums.wav"))[0]
+
+    def test_kick_snare_and_toms(self):
+        bars = [0.5 + 2 * b for b in range(12)]
+        for kit, together in (((55, 190, 130, 0.8), False), ((62, 175, 115, 0.6), True)):
+            fills = [b for i, b in enumerate(bars) if i % 4 == 3]
+            song = {
+                "kick": sorted([b + k for b in bars for k in (0, 0.75)] + ([b + 0.5 for b in bars] if together else [])),
+                "snare": [b + 0.5 for b in bars] + [b + 1.5 for b in bars if b not in fills],
+                "toms": [b + t for b in fills for t in (1.25, 1.5, 1.75)],
+            }
+            got = self.play(kit, song)
+            for piece, times in song.items():
+                right = [t for t in times if any(abs(t - g) < 0.03 for g in got[piece])]
+                self.assertGreaterEqual(len(right), 0.85 * len(times), f"{kit} {piece}")
+                self.assertLessEqual(len(got[piece]) - len(right), 1, f"{kit} {piece}")
+
+    def test_the_page_offers_the_update_for_older_songs(self):
+        page = (Path(server.STATIC_DIR) / "studio" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(f"project.chord_version >= {pipeline.CHORD_VERSION};", page)
+
+    def test_a_ringing_kick_is_not_a_tom(self):
+        got = self.play((58, 180, 120, 0.7), {"kick": [0.5 + 0.5 * i for i in range(24)]})
+        self.assertEqual((len(got["kick"]), got["snare"], got["toms"]), (24, [], []))
+
+
 class Cymbals(unittest.TestCase):
     """Made-up cymbals: noise above 5 kHz that dies away at different speeds."""
 

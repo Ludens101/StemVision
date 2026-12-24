@@ -45,7 +45,7 @@ The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also 
   - Dynamic programming fingering solver minimizes hand jumps and avoids unplayable chord stretches (>4 frets).
   - Detects the tuning, or choose one (**E / E♭ / D standard**, **Drop D / C / B**, **4-string / 5-string Bass**), hand-position presets (**Auto / Frets 0–5 / Frets 5–12**), and optional **1/16-note BPM grid quantization**.
 - **Physics-Based Multi-Label Drum Transcription**
-  - Classifies isolated drum hits into **Kick**, **Snare**, **Toms**, **Hi-Hat**, **Ride** and **Crash** (cymbals by how they ring on after the hit) and aligns patterns to the track's detected beats.
+  - Classifies isolated drum hits into **Kick**, **Snare**, **Toms**, **Hi-Hat**, **Ride** and **Crash** by what is left after the click of each hit, with limits found anew for the drums of every song, and aligns patterns to the track's detected beats.
   - Can be run again on saved projects without re-running Demucs.
 - **Full Printable Vector Sheet Music & Songsterr-Style TAB Mode**
   - Opens a full-song vector SVG score for any stem: **Treble Clef (`𝄞`)**, **Bass Clef (`𝄢`)**, **Piano Grand Staff (`𝄞 + 𝄢`)**, **5-Line Percussion Staff**, **TAB Only (Songsterr style with duration stems)**, or a **searchable Notes Table**.

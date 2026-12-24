@@ -174,7 +174,7 @@ function showPart() {
     $('positionSel').replaceChildren(...[['auto', 'posAuto'], ['low', 'posLow'], ['mid', 'posMid']].map(([v, k]) => h('option', { value: v }, t(k))));
     $('positionSel').value = prefs.position[part];
   }
-  $('updateBtn').hidden = !grid.approximate && project.chord_version >= 3;
+  $('updateBtn').hidden = !grid.approximate && project.chord_version >= 5; // CHORD_VERSION in pipeline.py
   $('editNotesBtn').hidden = editing;
   $('editNotesBtn').textContent = t(part === 'drums' ? 'editHits' : 'editNotes');
   $('editLyricsBtn').hidden = part !== 'vocals';
