@@ -27,7 +27,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, model_validator, field_validator
 
 from backing import make_backing_track
 from pipeline import (
@@ -199,18 +199,110 @@ def _disk_use(pdir: Path) -> Dict:
     return {"size": sum(sizes.values()), "can_free": round(wav * 0.7 + mp3) if wav else 0}
 
 
+def _read_folders() -> Dict:
+    """The library's folders, kept apart from the songs: {"folders": [{id, name}], "songs": {song id: folder id}}"""
+    path = PROJECTS_DIR / "folders.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"folders": [], "songs": {}}
+
+
+def _change_folders(change: Callable[[Dict], None]):
+    with PROJECT_LOCK:
+        data = _read_folders()
+        change(data)
+        write_json_atomic(PROJECTS_DIR / "folders.json", data)
+
+
+def _find_folder(data: Dict, folder_id: str) -> Dict:
+    folder = next((f for f in data["folders"] if f["id"] == folder_id), None)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return folder
+
+
+def _put_in_folder(pid: str, folder_id: Optional[str]):
+    """Folders exist only in the library: no file on disk moves. None takes the song out of its folder."""
+    def _move(data: Dict):
+        data["songs"].pop(pid, None)
+        if folder_id:
+            data["songs"][pid] = _find_folder(data, folder_id)["id"]
+
+    _change_folders(_move)
+
+
+def _forget_folder(pid: str):
+    """For a song that is gone. That must not fail because of the folders."""
+    try:
+        if pid in _read_folders()["songs"]:
+            _put_in_folder(pid, None)
+    except Exception as e:
+        print(f"[Could not take {pid} out of its folder]: {e}")
+
+
+class FolderName(BaseModel):
+    name: str = Field(max_length=60)
+
+    @field_validator("name")
+    @classmethod
+    def _not_blank(cls, name: str) -> str:
+        if not name.strip():
+            raise ValueError("A folder needs a name")
+        return name.strip()
+
+
+@app.post("/api/folders")
+def api_create_folder(payload: FolderName):
+    folder = {"id": uuid.uuid4().hex[:12], "name": payload.name}
+    _change_folders(lambda data: data["folders"].append(folder))
+    return folder
+
+
+@app.post("/api/folders/{folder_id}")
+def api_rename_folder(folder_id: str, payload: FolderName):
+    _change_folders(lambda data: _find_folder(data, folder_id).update(name=payload.name))
+    return {"id": folder_id, "name": payload.name}
+
+
+@app.delete("/api/folders/{folder_id}")
+def api_delete_folder(folder_id: str):
+    """Removes only the folder. Its songs stay in the library, outside any folder."""
+    def _remove(data: Dict):
+        data["folders"].remove(_find_folder(data, folder_id))
+        data["songs"] = {pid: f for pid, f in data["songs"].items() if f != folder_id}
+
+    _change_folders(_remove)
+    return {"deleted": folder_id}
+
+
+class SongFolder(BaseModel):
+    folder: Optional[str] = None
+
+
+@app.post("/api/projects/{project_id}/folder")
+def api_move_to_folder(project_id: str, payload: SongFolder):
+    pid = _safe_id(project_id)
+    if not (PROJECTS_DIR / pid / "analysis.json").exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    _put_in_folder(pid, payload.folder)
+    return {"folder": payload.folder}
+
+
 @app.get("/api/projects")
 def api_list_projects():
+    try:
+        library = _read_folders()
+    except Exception as e:  # the songs matter more than how they are sorted
+        print(f"[folders.json is unreadable, showing all songs without folders]: {e}")
+        library = {"folders": [], "songs": {}}
     items = []
     for meta_file in PROJECTS_DIR.glob("*/analysis.json"):
         if meta_file.parent.name.startswith("."):
             continue
         try:
-            items.append({**_project_summary(meta_file), **_disk_use(meta_file.parent)})
+            items.append({**_project_summary(meta_file), **_disk_use(meta_file.parent), "folder": library["songs"].get(meta_file.parent.name)})
         except Exception as e:
             print(f"[Skipping unreadable project {meta_file.parent.name}]: {e}")
     items.sort(key=lambda x: x["created_at"], reverse=True)
-    return {"projects": items}
+    return {"projects": items, "folders": library["folders"]}
 
 
 @app.get("/api/projects/{project_id}")
@@ -236,6 +328,7 @@ def api_delete_project(project_id: str):
     except OSError as e:
         raise HTTPException(status_code=409, detail="A file of this project is in use. Try again in a moment.") from e
     shutil.rmtree(trash, ignore_errors=True)
+    _forget_folder(pid)
     return {"deleted": pid}
 
 
@@ -247,6 +340,7 @@ async def api_analyze(
     language: str = Form("auto"),
     use_gpu: bool = Form(True),
     ui_lang: str = Form("en"),
+    folder: str = Form(""),
 ):
     if demucs_model not in ("htdemucs_6s", "htdemucs"):
         demucs_model = "htdemucs_6s"
@@ -268,6 +362,16 @@ async def api_analyze(
     with open(upload_path, "wb") as f:
         while chunk := await file.read(1024 * 1024):
             f.write(chunk)
+
+    if folder:
+        try:
+            _put_in_folder(job_id, folder)
+        except Exception as e:  # e.g. deleted meanwhile: the song still gets analyzed
+            print(f"[Song added outside of folder {folder}]: {e}")
+
+    def _give_up():
+        shutil.rmtree(pdir, ignore_errors=True)  # unfinished stems would sit on disk unseen
+        _forget_folder(job_id)
 
     def _work(progress):
         run_full_pipeline(
@@ -291,7 +395,7 @@ async def api_analyze(
         f"Файл «{orig_name}» отримано, очікує в черзі..."
         if ui_lang == "uk" else f"Received '{orig_name}', waiting in the queue...",
         _work,
-        on_failure=lambda: shutil.rmtree(pdir, ignore_errors=True),  # unfinished stems would sit on disk unseen
+        on_failure=_give_up,
     )
     return {"job_id": job_id}
 

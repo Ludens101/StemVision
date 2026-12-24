@@ -37,7 +37,7 @@ const PREFS = 'stemvision_studio';
 const prefs = {
   countIn: false, zoom: 6, labels: true, merge: true, snap: true, dark: false, perLine: 0, scoreKind: 'both', volume: 1, backing: { clicks: 'count', format: 'mp3' },
   trainer: { from: 60, to: 100, step: 5, every: 1 },
-  modes: {}, tuning: { guitar: 'auto', bass: 'auto' }, position: { guitar: 'auto', bass: 'auto' }, songs: {},
+  modes: {}, closedFolders: [], tuning: { guitar: 'auto', bass: 'auto' }, position: { guitar: 'auto', bass: 'auto' }, songs: {},
   ...JSON.parse(localStorage.getItem(PREFS) || '{}'),
 };
 const savePrefs = () => localStorage.setItem(PREFS, JSON.stringify(prefs));
@@ -1046,38 +1046,77 @@ $('backingForm').onsubmit = async (e) => {
 
 // ---------------------------------------------------------------- library
 
-let songs = [];
+let songs = [], folders = []; // a song's `folder` is the id of one of these, or null
+let draggedSong = null;
 const megabytes = (bytes) => (bytes >= 1e9 ? t('gb', { n: (bytes / 1e9).toFixed(1) }) : t('mb', { n: Math.round(bytes / 1e6) }));
 async function loadSongs() {
-  songs = (await api('/api/projects')).projects;
+  const library = await api('/api/projects');
+  songs = library.projects;
+  folders = library.folders.sort((a, b) => a.name.localeCompare(b.name, lang, { numeric: true, sensitivity: 'base' }));
   showSongs();
   return songs;
+}
+/** Buttons of a row in the library. Delete asks once more, in place. */
+function rowActions(name, del, sure, buttons) {
+  const box = h('div', { className: 'row' });
+  const idle = () => box.replaceChildren(...buttons, h('button', { className: 'btn', 'aria-label': `${t('del')}: ${name}`, onclick: ask }, t('del')));
+  const ask = () => {
+    const keep = h('button', { className: 'btn', onclick: idle }, t('keep'));
+    box.replaceChildren(h('button', { className: 'btn danger', onclick: del }, sure), keep);
+    keep.focus();
+  };
+  idle();
+  return box;
+}
+function songRow(s) {
+  const name = nameOf(s);
+  const row = h('div', { className: `song-row${s.id === project?.id ? ' current' : ''}`, draggable: folders.length > 0 },
+    h('button', { className: 'open', title: s.filename, onclick: () => { $('libraryDlg').close(); openProject(s.id); } },
+      h('strong', {}, name),
+      h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name, megabytes(s.size)].filter(Boolean).join(' · '))),
+    rowActions(name, () => deleteSong(s.id), t('delSure'), [
+      h('button', { className: 'btn', title: t('moveTo'), 'aria-label': `${t('moveTo')}: ${name}`, onclick: () => openMove(s) }, h('span', { className: 'icon-folder' })),
+      h('button', { className: 'btn', 'aria-label': `${t('rename')}: ${name}`, onclick: () => openName(s) }, t('renameShort')),
+    ]));
+  row.ondragstart = (e) => { draggedSong = s; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', name); row.classList.add('moving'); };
+  row.ondragend = () => { draggedSong = null; row.classList.remove('moving'); };
+  return row;
+}
+/** Lets songs be dropped on `el`, to go into the folder `id` (null: out of any folder). */
+function takesSongs(el, id) {
+  const fits = () => draggedSong && draggedSong.folder !== id;
+  el.ondragover = (e) => { if (fits()) { e.preventDefault(); el.classList.add('drop-here'); } };
+  el.ondragleave = (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('drop-here'); };
+  el.ondrop = (e) => { if (fits()) { e.preventDefault(); el.classList.remove('drop-here'); moveSong(draggedSong, id); } };
+  return el;
 }
 function showSongs() {
   const q = $('search').value.trim().toLowerCase();
   const found = songs.filter((s) => `${nameOf(s)} ${s.filename}`.toLowerCase().includes(q));
-  $('songs').replaceChildren(...found.map((s) => {
-    const actions = h('div', { className: 'row' });
-    const idle = () => actions.replaceChildren(
-      h('button', { className: 'btn', 'aria-label': `${t('rename')}: ${nameOf(s)}`, onclick: () => openName(s) }, t('renameShort')),
-      h('button', { className: 'btn', 'aria-label': `${t('del')}: ${nameOf(s)}`, onclick: ask }, t('del')));
-    const ask = () => {
-      const keep = h('button', { className: 'btn', onclick: idle }, t('keep'));
-      actions.replaceChildren(h('button', { className: 'btn danger', onclick: () => deleteSong(s.id) }, t('delSure')), keep);
-      keep.focus();
+  const groups = folders.map((f) => {
+    const all = songs.filter((s) => s.folder === f.id), inside = found.filter((s) => s.folder === f.id);
+    if (q && !inside.length) return null;
+    const open = !!q || !prefs.closedFolders.includes(f.id); // a search looks into closed folders too
+    const toggle = () => {
+      prefs.closedFolders = open ? [...prefs.closedFolders, f.id] : prefs.closedFolders.filter((id) => id !== f.id);
+      savePrefs(); showSongs();
+      $('songs').querySelector(`[data-folder="${f.id}"] .toggle`).focus();
     };
-    idle();
-    return h('div', { className: `song-row${s.id === project?.id ? ' current' : ''}` },
-      h('button', { className: 'open', title: s.filename, onclick: () => { $('libraryDlg').close(); openProject(s.id); } },
-        h('strong', {}, nameOf(s)),
-        h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name, megabytes(s.size)].filter(Boolean).join(' · '))),
-      actions);
-  }));
+    const el = h('section', { className: 'folder', 'data-folder': f.id },
+      h('div', { className: 'folder-head' },
+        h('button', { className: 'toggle', 'aria-expanded': open, disabled: !!q, onclick: toggle }, h('strong', {}, f.name), h('small', {}, t('folderSongs', { n: all.length }))),
+        rowActions(f.name, () => deleteFolder(f), t('folderDelSure'), [
+          h('button', { className: 'btn', 'aria-label': `${t('folderRename')}: ${f.name}`, onclick: () => openFolder(f) }, t('renameShort'))])),
+      ...(open ? inside.map(songRow) : []), ...(open && !all.length ? [h('p', {}, t('folderEmpty'))] : []));
+    return takesSongs(el, f.id);
+  }).filter(Boolean);
+  const loose = found.filter((s) => !s.folder).map(songRow);
+  $('songs').replaceChildren(...groups, takesSongs(h('section', { className: 'loose' }, ...loose), null));
   const total = (key) => songs.reduce((n, s) => n + s[key], 0), free = total('can_free');
   $('diskUse').textContent = songs.length ? t('diskUse', { size: megabytes(total('size')) }) : '';
   $('shrinkBtn').hidden = !free || [...jobs.values()].some((j) => j.kind === 'shrink');
   $('shrinkText').textContent = t('shrinkText', { size: megabytes(free) });
-  if (!found.length) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
+  if (!found.length && (q || !folders.length)) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
 }
 function showName() {
   $('songTitle').textContent = document.title = nameOf(project);
@@ -1102,6 +1141,53 @@ function openName(song) {
   };
   $('nameDlg').showModal();
   $('titleIn').select();
+}
+const postJson = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+async function moveSong(song, id) {
+  try {
+    await postJson(`/api/projects/${song.id}/folder`, { folder: id });
+    await loadSongs();
+    const to = folders.find((f) => f.id === id);
+    toast(to ? t('movedTo', { name: to.name }) : t('movedOut'));
+  } catch (err) { toast(t('error', { msg: err.message })); }
+}
+function openMove(song) {
+  const choice = (name, id) => h('button', { className: `btn${id === song.folder ? ' lit' : ''}`, 'aria-pressed': id === song.folder, onclick: () => { $('moveDlg').close(); if (id !== song.folder) moveSong(song, id); } }, name);
+  if (!folders.length) { openFolder(null, song); return; } // nothing to choose from yet
+  $('moveSong').textContent = nameOf(song);
+  $('moveChoices').replaceChildren(choice(t('folderNone'), null), ...folders.map((f) => choice(f.name, f.id)),
+    h('button', { className: 'btn', onclick: () => { $('moveDlg').close(); openFolder(null, song); } }, `${t('folderNew')}…`));
+  $('moveDlg').showModal();
+}
+/** Asks for the name of a new folder, or of `folder`. A new one gets `song` right away, if given. */
+function openFolder(folder, song) {
+  $('folderHead').textContent = t(folder ? 'folderRename' : 'folderNew');
+  $('folderIn').value = folder?.name || '';
+  $('folderError').textContent = '';
+  $('folderForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $('folderIn').value.trim();
+    if (!name) return;
+    if (folders.some((f) => f.id !== folder?.id && f.name.toLowerCase() === name.toLowerCase())) { $('folderError').textContent = t('folderTaken'); return; }
+    let made;
+    try {
+      made = await postJson(folder ? `/api/folders/${folder.id}` : '/api/folders', { name });
+      if (!song) await loadSongs();
+    } catch (err) { $('folderError').textContent = t('error', { msg: err.message }); return; }
+    $('folderDlg').close();
+    if (song) moveSong(song, made.id);
+  };
+  $('folderDlg').showModal();
+  $('folderIn').select();
+}
+async function deleteFolder(folder) {
+  try {
+    await api(`/api/folders/${folder.id}`, { method: 'DELETE' });
+    prefs.closedFolders = prefs.closedFolders.filter((id) => id !== folder.id); savePrefs();
+    await loadSongs();
+    toast(t('folderDeleted'));
+  } catch (err) { toast(t('error', { msg: err.message })); showSongs(); }
 }
 async function deleteSong(id) {
   try {
@@ -1132,7 +1218,13 @@ async function openLibrary() {
 const jobs = new Map(); // id -> { name, message, progress, failed, el }
 let file = null;
 function chooseFile(f) { file = f || null; $('fileName').textContent = file ? file.name : t('pickFile'); $('startBtn').disabled = !file; }
-function openNew(f) { chooseFile(f); $('file').value = ''; if (!$('newDlg').open) $('newDlg').showModal(); }
+function openNew(f) {
+  chooseFile(f); $('file').value = '';
+  if ($('newDlg').open) return;
+  $('newFolder').replaceChildren(h('option', { value: '' }, t('folderNone')), ...folders.map((x) => h('option', { value: x.id }, x.name)));
+  $('newFolderField').hidden = !folders.length;
+  $('newDlg').showModal();
+}
 
 const jobName = ({ name, projectId, kind }) => {
   if (kind === 'shrink') return t('shrinkName');
@@ -1161,7 +1253,7 @@ function analyze(f) {
   const id = `upload-${Date.now()}`, form = new FormData(), xhr = new XMLHttpRequest();
   const options = {
     demucs_model: $('newForm').elements.demucs.value, whisper_model: $('whisper').value, language: $('sungIn').value,
-    use_gpu: $('gpu').checked && !$('gpu').disabled, ui_lang: lang,
+    use_gpu: $('gpu').checked && !$('gpu').disabled, ui_lang: lang, folder: $('newFolder').value,
   };
   for (const [k, v] of Object.entries(options)) form.append(k, v);
   form.append('file', f);
@@ -1295,7 +1387,9 @@ $('songBtn').onclick = $('libraryBtn').onclick = openLibrary;
 $('search').oninput = showSongs;
 $('newBtn').onclick = $('emptyBtn').onclick = () => openNew(null);
 $('file').onchange = (e) => chooseFile(e.target.files[0]);
-$('newForm').onsubmit = () => analyze(file);
+$('newForm').onsubmit = () => { $('libraryDlg').close(); analyze(file); }; // the progress shows on the main page
+$('librarySongBtn').onclick = () => openNew(null);
+$('folderBtn').onclick = () => openFolder(null);
 for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
 for (const d of document.querySelectorAll('dialog')) d.addEventListener('pointerdown', (e) => {
   const r = d.getBoundingClientRect(); // a press outside the box is on the backdrop

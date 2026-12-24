@@ -18,6 +18,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Transpose**: up to 7 semitones up or down. Sound, notes, TAB, chords, MIDI, MusicXML and backing tracks all move; drums keep their sound and the saved song keeps its key.
 - **Speed trainer**: repeats a loop and plays it a little faster each time, for example from 60% to 100% in steps of 5%.
 - **Sections**: name the verse, chorus or solo, then jump there or loop it with a click.
+- **Folders**: sort songs into folders in the *Library*. Drag a song onto a folder or use the button next to it; deleting a folder keeps its songs.
 - **Song names**: give a song a proper title and artist in the *Library*; downloads use them too.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
 - **Transcribe again**: rewrites the notes, drums, beats and chords of a saved song from its separated audio in seconds, without touching the lyrics. Notes and chords you edited by hand can be kept. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.

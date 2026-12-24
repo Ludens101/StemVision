@@ -348,6 +348,42 @@ class Projects(unittest.TestCase):
         server.api_rename("aaaa", server.SongName(title="", artist="AC/DC"))
         self.assertEqual(server._download_name("aaaa", "bass.wav"), "Пісня_ 1 - bass.wav")
 
+    def folder_of(self, song):
+        return next(p["folder"] for p in server.api_list_projects()["projects"] if p["id"] == song)
+
+    def test_folders(self):
+        meta = self.dir / "aaaa" / "analysis.json"
+        before = meta.read_bytes()
+        rock = server.api_create_folder(server.FolderName(name=" Рок "))
+        live = server.api_create_folder(server.FolderName(name="Live"))
+        server.api_move_to_folder("aaaa", server.SongFolder(folder=rock["id"]))
+        self.assertEqual((self.folder_of("aaaa"), self.folder_of("bbbb")), (rock["id"], None))
+        server.api_move_to_folder("aaaa", server.SongFolder(folder=live["id"]))
+        server.api_move_to_folder("bbbb", server.SongFolder(folder=rock["id"]))
+        server.api_rename_folder(rock["id"], server.FolderName(name="Rock"))
+        self.assertEqual([f["name"] for f in server.api_list_projects()["folders"]], ["Rock", "Live"])
+        server.api_delete_folder(live["id"])  # its song stays
+        self.assertEqual((self.folder_of("aaaa"), self.folder_of("bbbb")), (None, rock["id"]))
+        self.assertEqual(meta.read_bytes(), before)
+        server.api_delete_project("bbbb")
+        self.assertEqual(server._read_folders()["songs"], {})
+        for bad in (lambda: server.api_move_to_folder("aaaa", server.SongFolder(folder=live["id"])),
+                    lambda: server.api_move_to_folder("nope", server.SongFolder(folder=rock["id"])),
+                    lambda: server.api_delete_folder("nope")):
+            with self.assertRaises(HTTPException):
+                bad()
+        with self.assertRaises(ValueError):
+            server.FolderName(name="  ")
+
+    def test_songs_are_listed_even_if_the_folders_are_unreadable(self):
+        (self.dir / "folders.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(self.ids(), ["bbbb", "aaaa"])
+        server.api_delete_project("aaaa")
+        self.assertEqual(self.ids(), ["bbbb"])
+        with self.assertRaises(ValueError):  # and that file is not overwritten
+            server.api_create_folder(server.FolderName(name="Rock"))
+        self.assertEqual((self.dir / "folders.json").read_text(encoding="utf-8"), "{broken")
+
     def test_sections_are_saved_in_order(self):
         rows = [server.Section(start=20, name="Chorus"), server.Section(start=0, name="Intro")]
         server.api_update_sections("aaaa", server.SectionsUpdate(sections=rows))

@@ -161,6 +161,7 @@
 
   <dialog class="drawer" id="libraryDlg">
     <div class="dlg-head"><h2 data-t="library"></h2><button class="btn" data-close data-t="close"></button></div>
+    <div class="library-add"><button class="btn lit" id="librarySongBtn" aria-haspopup="dialog" data-t="newSong"></button><button class="btn" id="folderBtn" aria-haspopup="dialog" data-t="folderNew"></button></div>
     <input type="search" id="search" data-t-placeholder="search" />
     <div class="songs" id="songs"></div>
     <div class="disk"><span id="diskUse"></span><button class="btn" id="shrinkBtn" aria-haspopup="dialog" data-t="shrink"></button></div>
@@ -187,6 +188,7 @@
           </select></label>
         <label class="field"><span data-t="sungIn"></span><select id="sungIn"></select></label>
       </div>
+      <label class="field" id="newFolderField"><span data-t="folder"></span><select id="newFolder"></select></label>
       <label class="check"><input type="checkbox" id="gpu" checked /><span data-t="useGpu"></span></label>
       <p class="hint" data-t="offlineHint"></p>
       <div class="dlg-foot"><button type="submit" class="btn lit big" id="startBtn" data-t="analyze"></button></div>
@@ -268,6 +270,21 @@
       <label class="check"><input type="checkbox" id="chordAll" /><span id="chordAllText"></span></label>
       <div class="dlg-foot"><button type="button" class="btn" id="chordRemove" data-t="chordRemove"></button><button type="submit" class="btn lit big" data-t="save"></button></div>
     </form>
+  </dialog>
+
+  <dialog id="folderDlg">
+    <form method="dialog" id="folderForm">
+      <div class="dlg-head"><h2 id="folderHead"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <label class="field"><span data-t="folderName"></span><input type="text" id="folderIn" maxlength="60" required autofocus /></label>
+      <p class="error" id="folderError" role="alert"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="save"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="moveDlg">
+    <div class="dlg-head"><h2 data-t="moveTo"></h2><button class="btn" data-close data-t="cancel"></button></div>
+    <p class="hint" id="moveSong"></p>
+    <div class="choices" id="moveChoices"></div>
   </dialog>
 
   <dialog id="shrinkDlg">

@@ -270,7 +270,8 @@ legend { padding: 0 0 4px; font-size: 13px; }
 
 .drawer { margin: 0; height: 100dvh; max-height: none; width: min(460px, 100vw); border-width: 0 1px 0 0; border-radius: 0; }
 .drawer[open] { display: flex; flex-direction: column; gap: 14px; }
-.songs { overflow-y: auto; margin: 0 -20px; flex: 1; }
+.songs { display: flex; flex-direction: column; overflow-y: auto; margin: 0 -20px; flex: 1; }
+.songs > * { flex: none; } .loose { flex: 1 0 auto; min-height: 48px; } /* room to drop a song outside of all folders */
 .disk { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; color: var(--dim); font-size: 13px; }
 .song-row { display: flex; align-items: center; gap: 8px; padding: 0 14px 0 20px; border-top: 1px solid var(--deep); min-height: 58px; }
 .song-row.current { background: var(--well); }
@@ -279,6 +280,21 @@ legend { padding: 0 0 4px; font-size: 13px; }
 .song-row .open:hover strong { color: var(--lamp); }
 .song-row small { color: var(--dim); font-size: 13px; }
 .songs p { padding: 16px 20px; color: var(--dim); }
+.library-add { display: flex; gap: 8px; } .library-add .btn { flex: 1; }
+.folder-head { display: flex; align-items: center; gap: 8px; padding: 0 14px 0 20px; min-height: 48px; border-top: 1px solid var(--deep); background: var(--panel-hi); }
+.folder-head .toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; padding: 8px 0; background: none; border: 0; text-align: left; }
+.folder-head .toggle::before { content: ''; flex: none; border: 5px solid transparent; border-left: 7px solid currentColor; border-right: 0; }
+.folder-head .toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+.folder-head .toggle:hover { color: var(--lamp); }
+.folder-head strong { font: 600 16px/1.25 var(--face); overflow-wrap: anywhere; }
+.folder-head small { color: var(--dim); font-size: 13px; white-space: nowrap; }
+.folder .song-row { padding-left: 38px; }
+.folder p { padding: 12px 20px 14px 38px; margin: 0; font-size: 14px; border-top: 1px solid var(--deep); }
+.drop-here { outline: 2px solid var(--lamp); outline-offset: -2px; }
+.moving { opacity: .5; }
+.icon-folder { display: block; width: 18px; height: 16px; background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.8' stroke-linejoin='round' d='M1.5 2.5h5l2 2.5h8v8.5h-15z'/%3E%3C/svg%3E") center / contain no-repeat; }
+.choices { display: grid; gap: 6px; margin-top: 12px; max-height: 50vh; overflow-y: auto; }
+.choices .btn { text-align: left; overflow-wrap: anywhere; }
 
 .dropveil { position: fixed; inset: 0; z-index: 50; display: none; place-content: center; background: #1c242ae6; border: 6px solid var(--lamp); font: 600 28px var(--face); }
 .dragging .dropveil { display: grid; }
@@ -315,6 +331,11 @@ legend { padding: 0 0 4px; font-size: 13px; }
   .group.end { margin-left: 0; gap: 8px 12px; }
   .key { width: 36px; } .key.play { width: 62px; }
   .chords, .knob:has(#volume) { display: none; } /* the sheet shows the chords, the phone has volume keys */
+}
+@media (max-width: 520px) { /* library: buttons below the name */
+  .song-row { flex-wrap: wrap; gap: 0 8px; padding-bottom: 10px; } .song-row .open { flex-basis: 100%; }
+  .folder-head { flex-wrap: wrap; gap: 0 8px; padding-top: 4px; padding-bottom: 6px; }
+  .folder-head .toggle { flex-basis: 100%; } .folder-head .row, .song-row .row { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
 
