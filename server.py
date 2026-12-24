@@ -29,12 +29,15 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, model_validator, field_validator
 
+import roformer
 from backing import make_backing_track
 from backup import BackupError, clean_settings, read_backup, restore_song, unpacked_size, write_backup
 from sections import find_sections
 from pipeline import (
     BASE_DIR,
     DRUM_MIDI,
+    MODELS_CACHE,
+    SEPARATORS,
     analyze_clean_drums,
     build_midi,
     format_lrc,
@@ -162,7 +165,7 @@ def serve_old_ui():
 
 @app.get("/api/system")
 def api_system():
-    return get_hardware_info()
+    return {**get_hardware_info(), "best_ready": roformer.is_downloaded(MODELS_CACHE)}
 
 
 _SUMMARIES: Dict[str, Tuple[int, Dict]] = {}
@@ -366,7 +369,7 @@ async def api_analyze(
     ui_lang: str = Form("en"),
     folder: str = Form(""),
 ):
-    if demucs_model not in ("htdemucs_6s", "htdemucs"):
+    if demucs_model not in SEPARATORS:
         demucs_model = "htdemucs_6s"
     if whisper_model not in ("tiny", "base", "small", "medium", "large-v3-turbo"):
         whisper_model = "small"

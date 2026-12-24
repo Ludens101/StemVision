@@ -1285,6 +1285,8 @@ function openNew(f) {
   if (isBackup(f)) { restore(f); return; }
   chooseFile(f); $('file').value = '';
   if ($('newDlg').open) return;
+  // The best one by itself only where it costs neither a download nor a long wait
+  $('newForm').elements.demucs.value = prefs.split || (hardware?.best_ready && hardware.cuda_available ? 'bs_roformer' : 'htdemucs_6s');
   $('newFolder').replaceChildren(h('option', { value: '' }, t('folderNone')), ...folders.map((x) => h('option', { value: x.id }, x.name)));
   $('newFolderField').hidden = !folders.length;
   $('newDlg').showModal();
@@ -1319,6 +1321,7 @@ function analyze(f) {
     demucs_model: $('newForm').elements.demucs.value, whisper_model: $('whisper').value, language: $('sungIn').value,
     use_gpu: $('gpu').checked && !$('gpu').disabled, ui_lang: lang, folder: $('newFolder').value,
   };
+  prefs.split = options.demucs_model; savePrefs();
   for (const [k, v] of Object.entries(options)) form.append(k, v);
   form.append('file', f);
   upload('/api/analyze', form, f.name, ({ job_id }) => trackJob({ job_id, filename: f.name }));
@@ -1356,6 +1359,7 @@ function trackJob({ job_id: id, filename: name, kind, project_id }) {
     } catch { showJob(id, { message: t('offline') }); setTimeout(poll, 3000); return; }
     if (job.status === 'done') {
       dropJob(id);
+      api('/api/system').then((info) => { hardware = info; showHardware(); }).catch(() => {}); // a model may be there now
       loadSongs().catch(() => {});
       if (kind === 'shrink') toast(job.message);
       else if (kind === 'retranscribe') updated(project_id, name);
@@ -1732,6 +1736,7 @@ function showHardware() {
   if (!hardware) return;
   $('hardware').textContent = hardware.cuda_available ? t('hwGpu', { name: hardware.device_name, vram: hardware.vram_gb }) : t('hwCpu');
   if (!hardware.cuda_available) { $('gpu').checked = false; $('gpu').disabled = true; }
+  $('bestText').textContent = [t('best'), !hardware.best_ready && t('bestFirst'), !hardware.cuda_available && t('bestSlow')].filter(Boolean).join(' ');
 }
 
 let resizeTimer;

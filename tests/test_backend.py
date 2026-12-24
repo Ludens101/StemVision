@@ -1,11 +1,13 @@
 """Run with: .venv\\Scripts\\python.exe -m unittest discover tests"""
 import asyncio
+import hashlib
 import io
 import json
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -13,11 +15,13 @@ from unittest import mock
 import numpy as np
 import pretty_midi
 import soundfile as sf
+import torch
 from fastapi import HTTPException, UploadFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backing
 import pipeline
+import roformer
 import sections
 import server
 
@@ -98,6 +102,69 @@ class Midi(unittest.TestCase):
         notes = [{"midi": 40, "start": 1.0, "end": 2.0}, {"midi": 40, "start": 1.5, "end": 2.5}]
         got = self.read(pipeline.build_midi(self.song(notes={"bass": notes}), "bass")).instruments[0].notes
         self.assertEqual([(round(n.start, 1), round(n.end, 1)) for n in got], [(1.0, 1.5), (1.5, 2.5)])
+
+
+class Roformer(unittest.TestCase):
+    def test_pieces_are_put_together_without_seams(self):
+        class Halves(torch.nn.Module):
+            def forward(self, x):
+                return torch.stack([x * 0.25, x * 0.75])
+
+        t = torch.arange(50000) / 1000
+        mix = torch.stack([torch.sin(t), torch.cos(t * 3)])
+        for length in (50000, 700, 20000):
+            heard = []
+            out = roformer.separate(Halves(), mix[:, :length], "cpu", heard.append, chunk=8000)
+            self.assertEqual(tuple(out.shape), (2, 2, length))
+            torch.testing.assert_close(out[0], mix[:, :length] * 0.25, atol=1e-5, rtol=0)
+            torch.testing.assert_close(out.sum(0), mix[:, :length], atol=1e-5, rtol=0)
+            self.assertEqual((heard[-1], heard == sorted(heard)), (1.0, True))
+
+    def test_the_network_keeps_the_shape(self):
+        model = roformer.BSRoformer(dim=16, depth=1).eval()
+        with torch.inference_mode():
+            self.assertEqual(tuple(model(torch.randn(2, 9000)).shape), (6, 2, 9000))
+
+    def fetch(self, folder, content, status=206, cut=None):
+        """Downloads from a pretend server. Returns the byte the client asked to start from."""
+        asked = []
+
+        def reply(request, timeout):
+            start = int(request.headers["Range"][6:-1])
+            asked.append(start)
+            body = io.BytesIO(content[start if status == 206 else 0:cut])
+            body.status = status
+            return body
+
+        with mock.patch.object(roformer.urllib.request, "urlopen", reply):
+            try:
+                roformer.download(Path(folder))
+            finally:
+                self.asked = asked
+
+    def test_download_is_checked_and_goes_on_after_a_break(self):
+        good = bytes(range(256)) * 9000
+        known = {"SIZE": len(good), "SHA256": hashlib.sha256(good).hexdigest()}
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(roformer, **known):
+            path = roformer.weights_path(Path(d))
+            with self.assertRaises(OSError):
+                self.fetch(d, good, cut=1_500_000)
+            self.assertFalse(path.exists())
+            self.fetch(d, good)
+            self.assertEqual((self.asked, path.read_bytes() == good), ([1_500_000], True))
+            self.fetch(d, good)
+            self.assertEqual(self.asked, [])  # nothing to do any more
+            path.unlink()
+            with self.assertRaises(OSError):
+                self.fetch(d, good[:-1] + b"x")
+            self.assertEqual(list(path.parent.iterdir()), [])  # a wrong file is not kept
+
+    def test_a_failed_download_tells_what_to_do(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pipeline, "MODELS_CACHE", Path(d)), \
+                mock.patch.object(roformer.urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")):
+            sf.write(f"{d}/x.wav", np.zeros((SR, 2)), SR)
+            with self.assertRaisesRegex(RuntimeError, "choose the fast option"):
+                pipeline.separate_stems(Path(d, "x.wav"), Path(d, "stems"), "bs_roformer")
 
 
 class Sections(unittest.TestCase):

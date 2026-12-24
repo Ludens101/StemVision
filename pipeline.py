@@ -2,7 +2,7 @@
 StemVision v2 — Local AI Audio Analysis Pipeline
 100% local execution (no cloud APIs):
   1. FFmpeg decode (audio or video -> 44.1 kHz stereo WAV)
-  2. Demucs (htdemucs_6s / htdemucs) -> 6 or 4 studio-quality stems
+  2. BS-RoFormer or Demucs (htdemucs_6s / htdemucs) -> 6 or 4 studio-quality stems
   3. Basic Pitch (ONNX) -> polyphonic notes & MIDI for Guitar, Bass, Piano, Vocals
   4. Faster-Whisper -> word-level & line-level karaoke lyrics from clean vocals
   5. Clean-stem Drum Transcription (Kick/Snare/Toms/Hi-Hat/Ride/Crash) + Chords + BPM + Key
@@ -186,7 +186,44 @@ def compute_waveform_peaks(audio: np.ndarray, num_bins: int = 600) -> List[float
 # =============================================================================
 _DEMUCS_CACHE = {}
 
-def separate_stems_demucs(
+SEPARATORS = ("bs_roformer", "htdemucs_6s", "htdemucs")
+
+
+def _separate_roformer(
+    audio: np.ndarray, use_gpu: bool, progress: Callable[[float, str], None], uk: bool
+) -> Tuple[List[str], np.ndarray, int]:
+    import torch
+    import roformer
+
+    device = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
+    if not roformer.is_downloaded(MODELS_CACHE):
+        def _loading(share: float):
+            mb = round(share * roformer.SIZE / 1e6)
+            progress(8 + 10 * share, f"Завантаження моделі найкращої якості, {mb} з 700 МБ (лише один раз)..."
+                     if uk else f"Downloading the best quality model, {mb} of 700 MB (only once)...")
+
+        try:
+            roformer.download(MODELS_CACHE, _loading)
+        except OSError as e:
+            raise RuntimeError(
+                f"Не вдалося завантажити модель найкращої якості. Спробуйте ще раз або виберіть швидкий варіант. ({e})"
+                if uk else f"The best quality model could not be downloaded. Try again, or choose the fast option. ({e})") from e
+    message = (f"BS-RoFormer розділяє трек на {len(roformer.STEMS)} партій ({device.upper()})..."
+               if uk else f"BS-RoFormer separating track into {len(roformer.STEMS)} stems ({device.upper()})...")
+    progress(19, message)
+    if "bs_roformer" not in _DEMUCS_CACHE:
+        _DEMUCS_CACHE["bs_roformer"] = roformer.load(roformer.weights_path(MODELS_CACHE))
+    model = _DEMUCS_CACHE["bs_roformer"].to(device)
+    try:
+        parts = roformer.separate(model, torch.from_numpy(audio.T.copy()), device, lambda share: progress(20 + 22 * share, message))
+    finally:
+        model.to("cpu")  # leave the graphics memory to the next steps
+        if device == "cuda":
+            torch.cuda.empty_cache()
+    return list(roformer.STEMS), parts.numpy(), roformer.SAMPLE_RATE
+
+
+def separate_stems(
     wav_path: Path,
     stems_dir: Path,
     model_name: str = "htdemucs_6s",
@@ -194,11 +231,40 @@ def separate_stems_demucs(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     ui_lang: str = "en",
 ) -> Tuple[List[str], Dict[str, List[float]], Dict[str, float]]:
+    """Splits the song (44.1 kHz stereo) and saves each part. Returns the parts, their waveforms and their levels."""
+    uk = (ui_lang == "uk")
+    if model_name == "bs_roformer":
+        audio, _ = sf.read(str(wav_path), dtype="float32", always_2d=True)
+        stem_names, sources, sr = _separate_roformer(audio, use_gpu, progress_cb or (lambda pct, msg: None), uk)
+    else:
+        stem_names, sources, sr = _separate_demucs(wav_path, model_name, use_gpu, progress_cb, uk)
+
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    waveforms: Dict[str, List[float]] = {}
+    rms_db: Dict[str, float] = {}
+    for idx, name in enumerate(stem_names):
+        if progress_cb:
+            progress_cb(
+                42 + (idx / len(stem_names)) * 10,
+                f"Збереження партії «{name}»..."
+                if uk else f"Saving stem '{name}'..."
+            )
+        stem_audio = np.clip(sources[idx].T, -1.0, 1.0)  # (N, 2)
+        rms = float(np.sqrt(np.mean(stem_audio ** 2)) + 1e-9)
+        rms_db[name] = round(20.0 * math.log10(rms), 1)
+        waveforms[name] = compute_waveform_peaks(stem_audio, 600)
+
+        sf.write(str(stems_dir / f"{name}.flac"), stem_audio, sr, subtype="PCM_16")
+    return stem_names, waveforms, rms_db
+
+
+def _separate_demucs(
+    wav_path: Path, model_name: str, use_gpu: bool, progress_cb: Optional[Callable[[float, str], None]], uk: bool
+) -> Tuple[List[str], np.ndarray, int]:
     import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 
-    uk = (ui_lang == "uk")
     device = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
     if progress_cb:
         progress_cb(
@@ -267,30 +333,9 @@ def separate_stems_demucs(
 
     sources = sources * std + mean
     sources_np = sources.cpu().numpy()
-
-    stems_dir.mkdir(parents=True, exist_ok=True)
-    stem_names: List[str] = list(model.sources)
-    waveforms: Dict[str, List[float]] = {}
-    rms_db: Dict[str, float] = {}
-
-    for idx, name in enumerate(stem_names):
-        if progress_cb:
-            progress_cb(
-                42 + (idx / len(stem_names)) * 10,
-                f"Збереження партії «{name}»..."
-                if uk else f"Saving stem '{name}'..."
-            )
-        stem_audio = np.clip(sources_np[idx].T, -1.0, 1.0)  # (N, 2)
-        rms = float(np.sqrt(np.mean(stem_audio ** 2)) + 1e-9)
-        rms_db[name] = round(20.0 * math.log10(rms), 1)
-        waveforms[name] = compute_waveform_peaks(stem_audio, 600)
-
-        sf.write(str(stems_dir / f"{name}.flac"), stem_audio, sr, subtype="PCM_16")
-
     if device == "cuda":
         torch.cuda.empty_cache()
-
-    return stem_names, waveforms, rms_db
+    return list(model.sources), sources_np, sr
 
 
 # =============================================================================
@@ -1182,7 +1227,7 @@ def run_full_pipeline(
     duration = decode_to_wav(input_path, orig_wav, sr=44100)
 
     # 2. Demucs stem separation
-    stem_names, waveforms, rms_db = separate_stems_demucs(
+    stem_names, waveforms, rms_db = separate_stems(
         orig_wav, stems_dir, model_name=demucs_model, use_gpu=use_gpu, progress_cb=progress_cb, ui_lang=ui_lang
     )
 

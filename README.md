@@ -35,7 +35,8 @@ The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also 
 ## Features
 
 - **6-Stem Neural Separation (`Demucs`)**
-  - Supports `htdemucs_6s` (**Vocals, Guitar, Bass, Drums, Piano, Other**) and `htdemucs` (4-stem fast mode).
+  - **Best quality**: `BS-RoFormer SW`, 6 parts with clearly less bleed (about 2 dB better than Demucs in our tests). Its 700 MB of weights are downloaded and checked when first chosen; their author has not published a license, so clear that up before any commercial use.
+  - Also supports `htdemucs_6s` (**Vocals, Guitar, Bass, Drums, Piano, Other**) and `htdemucs` (4-stem fast mode).
   - Interactive DAW-style mixer with per-stem volume, **Solo / Mute**, mini waveforms, and one-click WAV export.
 - **Polyphonic Pitch & MIDI Transcription (`Basic Pitch ONNX`)**
   - Transcribes every melodic stem (Vocals, Guitar, Bass, Piano, Other) into timestamped MIDI notes, then moves each start onto the attack heard in the audio.
@@ -61,7 +62,7 @@ The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also 
 ## Processing Pipeline
 
 1. **Media Decode** — Extracts stereo 44.1 kHz WAV from any audio or video file using bundled FFmpeg (`imageio-ffmpeg`).
-2. **Stem Separation** — Runs Meta's **Demucs** (`htdemucs_6s` or `htdemucs`) via PyTorch (CUDA or CPU).
+2. **Stem Separation** — Runs **BS-RoFormer** or Meta's **Demucs** (`htdemucs_6s` or `htdemucs`) via PyTorch (CUDA or CPU).
 3. **Note Transcription** — Runs Spotify's **Basic Pitch** (`nmp.onnx`) via ONNX Runtime on each melodic stem.
 4. **Drum & Rhythm Analysis** — Extracts BPM, downbeat alignment, and 4-piece multi-label drum hits from the isolated drum stem.
 5. **Key & Chord Detection** — Estimates the key (Krumhansl-Schmuckler), and one chord per half beat from the transcribed notes, the CQT spectrum and the bass, smoothed with Viterbi.
@@ -133,6 +134,7 @@ Open **http://127.0.0.1:8000** in your browser.
 StemVision/
 ├── server.py            # FastAPI backend, REST API, audio/MIDI/LRC streaming & export
 ├── pipeline.py          # Local AI pipeline (Demucs, Basic Pitch ONNX, Faster-Whisper, Drums, Chords)
+├── roformer.py          # The BS-RoFormer separation model and its download
 ├── sections.py          # Suggests where verses, choruses and other sections start
 ├── backup.py            # Backup files: writing, checking and restoring them
 ├── backing.py           # Backing tracks: mixing, speed change without pitch change, metronome click
