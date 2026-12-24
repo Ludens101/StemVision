@@ -21,7 +21,7 @@ from pipeline import format_lrc, stem_file, write_json_atomic, write_midi_files
 
 FORMAT = 1
 PARTS = {"vocals", "guitar", "bass", "drums", "piano", "other"}
-SETTINGS = {"perBar": (2, 7), "phase": (0, 6), "shift": (-7, 7)}  # what the browser remembers per song
+SETTINGS = {"perBar": (2, 7), "phase": (0, 6), "shift": (-7, 7), "feel": (0, 3)}  # what the browser remembers per song
 MAX_JSON = 200_000_000
 
 

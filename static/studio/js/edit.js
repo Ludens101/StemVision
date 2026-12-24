@@ -50,12 +50,11 @@ export function holdPlaces(notes, tab, spots) {
   return notes.map((n) => (strings.has(n) && n.string !== strings.get(n) ? { ...n, string: strings.get(n) } : n));
 }
 
-const sixteenth = (grid, time) => Math.round(grid.beatAt(time) * 4);
-export const snapTime = (grid, time) => Math.max(0, grid.timeAt(sixteenth(grid, time) / 4));
+export const snapTime = (feel, time) => Math.max(0, feel.timeAt(feel.tickAt(time)));
 
-/** Moves a note `steps` sixteenths along the song's own beats, or keeps it where it would leave the song. */
-export function shiftNote(note, grid, steps, duration) {
-  const start = grid.timeAt((sixteenth(grid, note.start) + steps) / 4);
+/** Moves a note `steps` divisions of the beat along the song's own beats, or keeps it where it would leave the song. */
+export function shiftNote(note, feel, steps, duration) {
+  const start = feel.timeAt(feel.step(feel.startOf(note), steps));
   if (start < -0.001 || start > duration - 0.05) return note;
   return moveTo(note, start, duration);
 }
@@ -63,9 +62,20 @@ export function moveTo(note, start, duration) {
   start = Math.max(0, Math.min(duration - 0.05, start));
   return { ...note, start, end: Math.min(duration, start + note.end - note.start) };
 }
-export function stretchNote(note, grid, steps, duration) {
-  const q = Math.max(sixteenth(grid, note.start) + 1, sixteenth(grid, note.end) + steps);
-  return { ...note, end: Math.min(duration, grid.timeAt(q / 4)) };
+export function stretchNote(note, feel, steps, duration) {
+  const q = Math.max(feel.step(feel.startOf(note), 1), feel.step(feel.endOf(note), steps));
+  return { ...note, end: Math.min(duration, feel.timeAt(q)) };
+}
+/**
+ * Where the notes of one beat go when it becomes a triplet, or straight again. places: their ticks from the beat.
+ * Returns a Map from old to new place, or null when they do not fit.
+ */
+export function redivide(places, triplet) {
+  const from = [...new Set(places)].sort((a, b) => a - b), to = triplet ? [0, 4, 8] : [0, 3, 6, 9];
+  if (from.at(-1) === 0 || from.length > to.length) return null;
+  if (triplet && from.length === 3) return new Map(from.map((p, i) => [p, to[i]]));
+  if (triplet && from.length === 2 && from[0] > 0) return new Map([[from[0], 4], [from[1], 8]]);
+  return new Map(from.map((p) => [p, to.reduce((a, b) => (Math.abs(b - p) <= Math.abs(a - p) ? b : a))]));
 }
 
 export const hitKey = (piece, time) => `${piece} ${time}`;

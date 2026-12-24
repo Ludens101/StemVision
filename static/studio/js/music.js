@@ -1,4 +1,5 @@
 /* Music logic without any drawing: beat grid, spelling, note clean-up, fingering, rhythm. */
+import { BEAT, TRIPLET } from './rhythm.js';
 
 export const PARTS = {
   vocals: { clef: 'treble', shift: 0 },
@@ -186,12 +187,11 @@ export function mergeRepeats(notes, beatSec) {
   return out;
 }
 
-/** Adds q0/q1: start and end in sixteenths from bar 1. With `snap`, also moves the times onto that grid. */
-export function quantize(notes, grid, snap) {
+/** Adds q0/q1: start and end in ticks from bar 1, in the rhythm of `feel`. With `snap`, also moves the times onto it. */
+export function quantize(notes, feel, snap) {
   const out = [], seen = new Map();
   for (const n of notes) {
-    const q0 = Math.max(0, Math.round(grid.beatAt(n.start) * 4));
-    const q1 = Math.max(q0 + 1, Math.round(grid.beatAt(n.end) * 4));
+    const q0 = feel.startOf(n), q1 = feel.endOf(n);
     const same = seen.get(q0 * 128 + n.midi);
     if (same) {
       same.q1 = Math.max(same.q1, q1); same.end = Math.max(same.end, n.end);
@@ -201,7 +201,7 @@ export function quantize(notes, grid, snap) {
       continue;
     }
     const m = { ...n, q0, q1 };
-    if (snap) { m.start = Math.max(0, grid.timeAt(q0 / 4)); m.end = grid.timeAt(q1 / 4); }
+    if (snap) { m.start = Math.max(0, feel.timeAt(q0)); m.end = feel.timeAt(q1); }
     seen.set(q0 * 128 + n.midi, m);
     out.push(m);
   }
@@ -321,46 +321,61 @@ export function lyricPhrases(lyrics) {
 
 // ---------------------------------------------------------------- written rhythm
 
-const VALUES = [16, 12, 8, 6, 4, 3, 2, 1]; // note lengths that have a symbol, in sixteenths
+const VALUES = [16, 12, 8, 6, 4, 3, 2, 1].map((v) => v * 3); // note lengths that have a symbol, in ticks
 
 /**
  * Turns quantized notes into bars of written notes and rests that always add up.
- * Returns bars of { q, len, notes, tied }, where notes is null for a rest and q counts from the bar line.
+ * Returns bars of { q, len, notes, tied, tri, tuplet }, where notes is null for a rest and q counts from the bar line.
+ * tri: part of a triplet, so it is written half as long again as it sounds. tuplet: 'start' or 'stop' of one.
  */
-export function writeRhythm(notes, grid, drums = false) {
-  const size = grid.perBar * 4;
+export function writeRhythm(notes, feel, drums = false) {
+  const { grid } = feel, size = grid.perBar * BEAT, end = grid.bars * size;
   const bars = Array.from({ length: grid.bars }, () => []);
   const starts = new Map();
   for (const n of notes) (starts.get(n.q0) || starts.set(n.q0, []).get(n.q0)).push(n);
-  const onsets = [...starts.keys()].filter((q) => q < grid.bars * size).sort((a, b) => a - b);
-  const end = grid.bars * size;
+  const onsets = [...starts.keys()].filter((q) => q < end).sort((a, b) => a - b);
+  const triplet = (beat) => feel.kind(beat) === TRIPLET;
 
-  const rest = (from, to) => {
+  /** Writes one length after another from `from` to `to`; pick(place in the bar, room) chooses among straight ones. */
+  const fill = (from, to, item, pick) => {
     for (let q = from; q < to;) {
-      const inBar = q % size, room = Math.min(to - q, size - inBar);
-      if (inBar === 0 && room === size) { bars[q / size].push({ q: 0, len: size, notes: null }); q += size; continue; }
-      const len = inBar % 4 === 0 && room >= 4 ? 4 : inBar % 2 === 0 && room >= 2 ? 2 : 1;
-      bars[Math.floor(q / size)].push({ q: inBar, len, notes: null });
+      const beat = Math.floor(q / BEAT), next = (beat + 1) * BEAT, inBar = q % size;
+      let len, tri = false;
+      if (triplet(beat) && (q % BEAT || to < next)) { tri = true; len = Math.min(to, next) - q; } // 4 or 8 ticks
+      else {
+        let room = Math.min(to - q, size - inBar);
+        for (let b = beat + 1; b * BEAT < q + room; b++) if (triplet(b) && to < (b + 1) * BEAT) room = b * BEAT - q; // stop before a triplet it ends in
+        len = pick(inBar, room);
+      }
+      bars[Math.floor(q / size)].push({ q: inBar, len, ...item(q), ...(tri && { tri }) });
       q += len;
     }
   };
+  const rest = (from, to) => fill(from, to, () => ({ notes: null }), (inBar, room) => (
+    room === size ? size : inBar % 12 === 0 && room >= 12 ? 12 : inBar % 6 === 0 && room >= 6 ? 6 : 3));
 
   rest(0, onsets[0] ?? end);
   onsets.forEach((q, i) => {
     const next = onsets[i + 1] ?? end, group = starts.get(q);
     let stop;
-    if (drums) stop = Math.min(next, (Math.floor(q / 4) + 1) * 4);
+    if (drums) stop = Math.min(next, (Math.floor(q / BEAT) + 1) * BEAT);
     else {
       stop = Math.min(next, Math.max(...group.map((n) => n.q1)));
-      if (next - stop < 2) stop = next; // a short gap is articulation, not a rest
+      if (next - stop < 6) stop = next; // a short gap is articulation, not a rest
     }
-    for (let p = q, tied = false; p < stop; tied = true) {
-      const inBar = p % size, room = Math.min(stop - p, size - inBar);
-      const len = VALUES.find((v) => v <= room);
-      bars[Math.floor(p / size)].push({ q: inBar, len, notes: group, tied });
-      p += len;
-    }
+    fill(q, stop, (p) => ({ notes: group, tied: p > q }), (_, room) => VALUES.find((v) => v <= room));
     rest(stop, next);
   });
+  for (const bar of bars) for (let b = 0; b < grid.perBar; b++) {
+    const inBeat = (n) => bar.filter((x) => x.tri && Math.floor(x.q / BEAT) === n);
+    const group = inBeat(b), next = inBeat(b + 1), two = [...group, ...next];
+    // Three notes over two beats are three quarters under one bracket, not one of them split at the beat
+    if (two.length === 4 && two.map((x) => x.len).join() === '8,4,4,8' && (next[0].tied || (!group[1].notes && !next[0].notes))) {
+      group[1].len = 8;
+      bar.splice(bar.indexOf(next[0]), 1);
+      group[0].tuplet = 'start'; next[1].tuplet = 'stop';
+      b++;
+    } else if (group.length) { group[0].tuplet = 'start'; group.at(-1).tuplet = 'stop'; }
+  }
   return bars;
 }

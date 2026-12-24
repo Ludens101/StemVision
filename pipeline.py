@@ -439,6 +439,38 @@ def write_midi_files(project_dir: Path, data: Dict) -> List[str]:
     return sorted(written)
 
 
+def sharpen_starts(notes: List[Dict], y: np.ndarray, sr: int = 22050) -> List[Dict]:
+    """
+    Moves the start of each note onto the attack heard in the audio, if there is one close by. The transcriber
+    is off by some 30 ms, which is most of the difference between a sixteenth and a triplet.
+    Such notes get "sharp": how clearly the attack stands out (1 is typical, 3 and more is very clear).
+    """
+    import librosa
+    from scipy.ndimage import median_filter, uniform_filter1d
+
+    hop, fft = 128, 512
+    if not notes or len(y) < sr // 2:
+        return notes
+    level = np.abs(librosa.stft(y, n_fft=fft, hop_length=hop))
+    level = np.log1p(100 * level / (np.percentile(level, 99) + 1e-9))
+    rise = np.pad(np.maximum(0, level[:, 2:] - level[:, :-2]).mean(axis=0), 1)
+    rise = np.maximum(0, rise - median_filter(rise, 81))
+    rise /= np.sqrt(uniform_filter1d(rise ** 2, 345)) + 1e-6  # against the loudness of the last seconds
+    times = np.arange(len(rise)) * hop / sr
+    out = []
+    for n in notes:
+        a, b = np.searchsorted(times, (n["start"] - 0.075, n["start"] + 0.035))
+        if b - a > 2:
+            # The transcriber is rather late than early
+            i = a + int((rise[a:b] * np.exp(-0.5 * ((times[a:b] - n["start"] + 0.015) / 0.04) ** 2)).argmax())
+            if rise[i] > 1:
+                start = round(float(times[i]), 3)
+                n = {**n, "start": start, "end": max(n["end"], round(start + 0.05, 3)), "sharp": round(float(rise[i]), 1)}
+        out.append(n)
+    out.sort(key=lambda n: (n["start"], n["midi"]))
+    return out
+
+
 def transcribe_stem_notes(
     wav_path: Path,
     stem_role: str,
@@ -874,7 +906,7 @@ def analyze_key(stems_dir: Path, stem_names: List[str]) -> str:
     return best_key
 
 
-CHORD_VERSION = 2  # stored with a song, so the UI can offer to update chords found by an older method
+CHORD_VERSION = 3  # stored with a song, so the UI can offer to update notes and chords found by an older method
 CHORD_TYPES = {  # intervals, and how much better than a simpler chord it has to fit
     "": ((0, 4, 7), 0.03),
     "m": ((0, 3, 7), 0.03),
@@ -1020,6 +1052,8 @@ def transcribe_melodic_stems(
     pct_from: float = 55,
     pct_span: float = 18,
 ) -> Tuple[Dict[str, List[Dict]], str]:
+    import librosa
+
     notes_by_stem: Dict[str, List[Dict]] = {}
     engine = "basic-pitch-onnx"
     active = [spec for spec in MELODIC_SPECS if spec[0] in stem_names]
@@ -1034,9 +1068,9 @@ def transcribe_melodic_stems(
                 f"Basic Pitch: розпізнавання нот та MIDI для «{sname}»..."
                 if ui_lang == "uk" else f"Basic Pitch: transcribing notes & MIDI for '{sname}'..."
             )
-        notes_by_stem[sname], engine = transcribe_stem_notes(
-            stem_file(stems_dir, sname), stem_role=sname, min_midi=lo, max_midi=hi
-        )
+        wav = stem_file(stems_dir, sname)
+        notes, engine = transcribe_stem_notes(wav, stem_role=sname, min_midi=lo, max_midi=hi)
+        notes_by_stem[sname] = sharpen_starts(notes, librosa.load(str(wav), sr=22050, mono=True)[0])
     return notes_by_stem, engine
 
 

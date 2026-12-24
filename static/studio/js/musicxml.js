@@ -1,9 +1,10 @@
 /* The written score as a MusicXML 4.0 file, for MuseScore, Guitar Pro, Sibelius and others. */
 import { DRUMS, PARTS, ROOTS, splitChord, writeRhythm } from './music.js';
+import { BEAT } from './rhythm.js';
 
 const esc = (s) => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const LETTERS = 'CDEFGAB';
-const TYPES = { 16: ['whole'], 12: ['half', 1], 8: ['half'], 6: ['quarter', 1], 4: ['quarter'], 3: ['eighth', 1], 2: ['eighth'], 1: ['16th'] };
+const TYPES = { 48: ['whole'], 36: ['half', 1], 24: ['half'], 18: ['quarter', 1], 12: ['quarter'], 9: ['eighth', 1], 6: ['eighth'], 3: ['16th'] };
 const CLEFS = { treble: ['G', 2], bass: ['F', 4], drums: ['percussion'], tab: ['TAB', 5] };
 const KINDS = {
   '': 'major', m: 'minor', 5: 'power', 7: 'dominant', m7: 'minor-seventh', maj7: 'major-seventh', sus2: 'suspended-second', sus4: 'suspended-fourth',
@@ -15,11 +16,11 @@ const DRUM_KIT = { // where each piece is written, and its General MIDI note
 };
 
 /**
- * o: { title, artist, date, grid, key, chords, sections, bpm, parts: [{ part, name, notes, tab, tuning, staff, showTab, words }] }
- * `notes` and `tab` are quantized, as for buildScore. One quarter note is 4 divisions, so a sixteenth is 1.
+ * o: { title, artist, date, grid, key, chords, sections, bpm, swing, parts: [{ part, name, notes, tab, tuning, feel, staff, showTab, words }] }
+ * `notes` and `tab` are quantized, as for buildScore. One division is one tick, so a quarter note is 12.
  */
 export function buildMusicXml(o) {
-  const parts = o.parts.map((p) => ({ ...p, staves: stavesOf(p, o.grid) }));
+  const parts = o.parts.map((p) => ({ ...p, staves: stavesOf(p) }));
   let last = o.grid.bars - 1;
   while (last > 0 && !parts.some((p) => p.staves.some((s) => s.bars[last].some((x) => x.notes)))) last--;
   const list = parts.map((p, i) => scorePart(p, `P${i + 1}`)).join('');
@@ -30,14 +31,14 @@ export function buildMusicXml(o) {
 `;
 }
 
-function stavesOf(p, grid) {
+function stavesOf(p) {
   const { clef } = PARTS[p.part], out = [];
   if (p.staff) {
     if (clef === 'grand') {
-      out.push({ clef: 'treble', bars: writeRhythm(p.notes.filter((n) => n.midi >= 60), grid) }, { clef: 'bass', bars: writeRhythm(p.notes.filter((n) => n.midi < 60), grid) });
-    } else out.push({ clef, bars: writeRhythm(p.notes, grid, clef === 'drums') });
+      out.push({ clef: 'treble', bars: writeRhythm(p.notes.filter((n) => n.midi >= 60), p.feel) }, { clef: 'bass', bars: writeRhythm(p.notes.filter((n) => n.midi < 60), p.feel) });
+    } else out.push({ clef, bars: writeRhythm(p.notes, p.feel, clef === 'drums') });
   }
-  if (p.showTab) out.push({ clef: 'tab', bars: writeRhythm(p.tab, grid) });
+  if (p.showTab) out.push({ clef: 'tab', bars: writeRhythm(p.tab, p.feel) });
   for (const s of out) markTies(s.bars);
   return out;
 }
@@ -59,7 +60,7 @@ function scorePart(p, id) {
 }
 
 function measures(o, p, id, last, first) {
-  const { grid } = o, size = grid.perBar * 4, count = p.staves.length;
+  const { grid } = o, size = grid.perBar * BEAT, count = p.staves.length;
   const words = placeWords(o, p);
   const above = first ? chordsAndSections(o) : []; // [{ q, xml }] in the order they are written, only above the top part
   let tempo = 0, out = '';
@@ -71,6 +72,7 @@ function measures(o, p, id, last, first) {
     if (first && b === 0) out += `<direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>${Math.round(o.bpm)}</per-minute></metronome></direction-type><sound tempo="${now}"/></direction>`;
     else if (first && Math.abs(now - tempo) >= 0.5) out += `<sound tempo="${now}"/>`;
     if (b === 0 || Math.abs(now - tempo) >= 0.5) tempo = now;
+    if (first && b === 0 && o.parts.some((x) => x.feel.swung)) out += `<direction placement="above"><direction-type><words>${esc(o.swing || 'Swing')}</words></direction-type><sound><swing><first>2</first><second>1</second><swing-type>eighth</swing-type></swing></sound></direction>`;
 
     p.staves.forEach((staff, s) => {
       if (s) out += `<backup><duration>${size}</duration></backup>`;
@@ -93,7 +95,7 @@ const offset = (q) => (q ? `<offset>${q}</offset>` : '');
 function attributes(o, p) {
   const { key, grid } = o, count = p.staves.length;
   const each = (f) => p.staves.map((s, i) => f(s, count > 1 ? ` number="${i + 1}"` : '')).join('');
-  return `<attributes><divisions>4</divisions><key><fifths>${p.part === 'drums' ? 0 : key.fifths}</fifths>${key.known && p.part !== 'drums' ? `<mode>${key.minor ? 'minor' : 'major'}</mode>` : ''}</key><time><beats>${grid.perBar}</beats><beat-type>4</beat-type></time>${count > 1 ? `<staves>${count}</staves>` : ''}${each((s, n) => {
+  return `<attributes><divisions>${BEAT}</divisions><key><fifths>${p.part === 'drums' ? 0 : key.fifths}</fifths>${key.known && p.part !== 'drums' ? `<mode>${key.minor ? 'minor' : 'major'}</mode>` : ''}</key><time><beats>${grid.perBar}</beats><beat-type>4</beat-type></time>${count > 1 ? `<staves>${count}</staves>` : ''}${each((s, n) => {
     const [sign, line] = CLEFS[s.clef];
     // Guitar and bass sound an octave lower than a plain clef says. The little 8 below the clef says so.
     const octave = s.clef !== 'tab' && PARTS[p.part].shift ? '<clef-octave-change>-1</clef-octave-change>' : '';
@@ -116,10 +118,11 @@ function pitch(key, midi) {
 /** One rest, or the notes that start together. */
 function notesXml(o, p, id, staff, item, size, s, count, text) {
   const where = `<voice>${s * 4 + 1}</voice>`, on = count > 1 ? `<staff>${s + 1}</staff>` : '';
-  const [type, dot] = TYPES[item.len] || [];
-  const length = `${type ? `<type>${type}</type>` : ''}${dot ? '<dot/>' : ''}`;
+  const [type, dot] = TYPES[item.tri ? item.len * 1.5 : item.len] || [];
+  const length = `${type ? `<type>${type}</type>` : ''}${dot ? '<dot/>' : ''}${item.tri ? '<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>' : ''}`;
+  const tuplet = item.tuplet ? `<tuplet type="${item.tuplet}" bracket="yes"/>` : '';
   if (!item.notes) {
-    return item.len === size ? `<note><rest measure="yes"/><duration>${size}</duration>${where}${on}</note>` : `<note><rest/><duration>${item.len}</duration>${where}${length}${on}</note>`;
+    return item.len === size ? `<note><rest measure="yes"/><duration>${size}</duration>${where}${on}</note>` : `<note><rest/><duration>${item.len}</duration>${where}${length}${on}${tuplet && `<notations>${tuplet}</notations>`}</note>`;
   }
   const seen = new Set();
   const heads = staff.clef === 'drums' ? DRUMS.filter((d) => item.notes.some((n) => n.piece === d)) : item.notes.filter((n) => !seen.has(n.midi) && seen.add(n.midi)).sort((a, b) => a.midi - b.midi);
@@ -127,16 +130,16 @@ function notesXml(o, p, id, staff, item, size, s, count, text) {
     const chord = i ? '<chord/>' : '', lyric = !i && text ? `<lyric number="1"><syllabic>single</syllabic><text>${esc(text)}</text></lyric>` : '';
     if (staff.clef === 'drums') {
       const [, step, octave] = DRUM_KIT[n];
-      return `<note>${chord}<unpitched><display-step>${step}</display-step><display-octave>${octave}</display-octave></unpitched><duration>${item.len}</duration><instrument id="${id}-${n}"/>${where}${length}<stem>up</stem>${n === 'hihat' ? '<notehead>x</notehead>' : ''}${on}</note>`;
+      return `<note>${chord}<unpitched><display-step>${step}</display-step><display-octave>${octave}</display-octave></unpitched><duration>${item.len}</duration><instrument id="${id}-${n}"/>${where}${length}<stem>up</stem>${n === 'hihat' ? '<notehead>x</notehead>' : ''}${on}${!i && tuplet ? `<notations>${tuplet}</notations>` : ''}</note>`;
     }
     const { step, alter, octave } = pitch(o.key, n.midi);
     const ties = [item.tied && 'stop', item.goesOn && 'start'].filter(Boolean);
-    const notations = ties.map((v) => `<tied type="${v}"/>`).join('') + (staff.clef === 'tab' ? `<technical><string>${n.s + 1}</string><fret>${n.f}</fret></technical>` : '');
+    const notations = ties.map((v) => `<tied type="${v}"/>`).join('') + (i ? '' : tuplet) + (staff.clef === 'tab' ? `<technical><string>${n.s + 1}</string><fret>${n.f}</fret></technical>` : '');
     return `<note>${chord}<pitch><step>${step}</step>${alter ? `<alter>${alter}</alter>` : ''}<octave>${octave}</octave></pitch><duration>${item.len}</duration>${ties.map((v) => `<tie type="${v}"/>`).join('')}${where}${length}${on}${notations ? `<notations>${notations}</notations>` : ''}${lyric}</note>`;
   }).join('');
 }
 
-const sixteenth = (grid, time) => Math.max(0, Math.round(grid.beatAt(time) * 4));
+const sixteenth = (grid, time) => Math.max(0, Math.round(grid.beatAt(time) * 4) * 3);
 
 function chordsAndSections(o) {
   const out = [], at = new Map();
@@ -156,12 +159,12 @@ function chordsAndSections(o) {
 
 /** Gives each word to the note it is sung on. Words with no note near them are written as plain text below the staff. */
 function placeWords(o, p) {
-  const texts = new Map(), loose = [], size = o.grid.perBar * 4;
+  const texts = new Map(), loose = [], size = o.grid.perBar * BEAT;
   const starts = (p.staves[0]?.bars || []).flatMap((bar, b) => bar.filter((x) => x.notes && !x.tied).map((item) => ({ q: b * size + item.q, item })));
   for (const w of p.words || []) {
-    const q = o.grid.beatAt(w.start) * 4;
+    const q = p.feel.written(w.start);
     const near = starts.reduce((a, b) => (a && Math.abs(a.q - q) <= Math.abs(b.q - q) ? a : b), null);
-    if (near && Math.abs(near.q - q) <= 4) texts.set(near.item, [texts.get(near.item), w.word].filter(Boolean).join(' '));
+    if (near && Math.abs(near.q - q) <= BEAT) texts.set(near.item, [texts.get(near.item), w.word].filter(Boolean).join(' '));
     else loose.push({ q: Math.max(0, Math.round(q)), word: w.word });
   }
   return { at: (item) => texts.get(item), loose };

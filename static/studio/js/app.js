@@ -1,10 +1,11 @@
 /* StemVision studio: wires the page, the audio engine and the notation together. */
-import { History, hitKey, holdPlaces, joined, moveChord, moveTo, putChord, putHit, putNote, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
+import { History, hitKey, holdPlaces, joined, moveChord, moveTo, putChord, putHit, putNote, redivide, removeNotes, shiftNote, snapTime, stretchNote, targetsOf } from './edit.js';
 import { Engine } from './engine.js';
 import { lang, setLang, songLanguages, t, translatePage } from './i18n.js';
 import { NEEDLE, chordAt, drawLive, layout, noteAt } from './live.js';
 import { CHORDS, DRUMS, Grid, Key, MAX_FRET, PARTS, ROOTS, TUNINGS, detectTuning, fingering, lyricPhrases, mergeRepeats, quantize, splitChord, transposeSong } from './music.js';
 import { buildMusicXml } from './musicxml.js';
+import { TRIPLET, BEAT, Feel, attacks, findFeel } from './rhythm.js';
 import { buildScore } from './score.js';
 
 const $ = (id) => document.getElementById(id);
@@ -126,15 +127,19 @@ const notesOf = (p) => cached(`notes ${p}`, () => {
   const raw = project.notes?.[p] || [];
   return prefs.merge ? mergeRepeats(raw, beatSec()) : raw.map((n) => ({ ...n, src: [n] }));
 });
+/** How each beat is divided in a part: into sixteenths, triplets or swung eighths. Parts share what they hear. */
+const HOW = ['auto', 'plain', 'triplets', 'swing']; // the setting is kept as a place in this list
+const feelOf = (p) => cached('feel all', () => findFeel(grid, Object.fromEntries(parts
+  .map((x) => [x, attacks(x === 'drums' ? hitsOf() : notesOf(x))]).filter(([, a]) => a.length)), HOW[prefs.songs[project.id]?.feel] || 'auto'))[p] || new Feel(grid);
 const quantOf = (p) => cached(`quant ${p}`, () => (p === 'drums'
   ? DRUMS.flatMap((piece) => (project.drums?.[piece] || []).map((time) => {
-    const q0 = Math.max(0, Math.round(grid.beatAt(time) * 4));
-    return { piece, start: time, q0, q1: q0 + 1 };
+    const q0 = feelOf(p).tickAt(time);
+    return { piece, start: time, q0, q1: feelOf(p).step(q0, 1) };
   }))
-  : quantize(notesOf(p), grid, false)));
+  : quantize(notesOf(p), feelOf(p), false)));
 const autoTuning = (p) => cached(`auto ${p}`, () => detectTuning(p, notesOf(p)));
 const tuningOf = (p) => TUNINGS[p][TUNINGS[p][prefs.tuning[p]] ? prefs.tuning[p] : autoTuning(p)];
-const tabOf = (p) => cached(`tab ${p}`, () => fingering(quantize(notesOf(p), grid, prefs.snap), tuningOf(p), prefs.position[p]));
+const tabOf = (p) => cached(`tab ${p}`, () => fingering(quantize(notesOf(p), feelOf(p), prefs.snap), tuningOf(p), prefs.position[p]));
 const hitsOf = () => cached('hits drums', () => DRUMS.flatMap((piece) => drumsOf()[piece].map((start) => ({ piece, start, end: start + 0.09, src: [hitKey(piece, start)] }))).sort((a, b) => a.start - b.start));
 const drumsOf = () => cached('all drums', () => Object.fromEntries(DRUMS.map((d) => [d, project.drums?.[d] || []])));
 /** Keys shown on the piano roll: fixed for the whole song, so the picture never jumps. */
@@ -169,7 +174,7 @@ function showPart() {
     $('positionSel').replaceChildren(...[['auto', 'posAuto'], ['low', 'posLow'], ['mid', 'posMid']].map(([v, k]) => h('option', { value: v }, t(k))));
     $('positionSel').value = prefs.position[part];
   }
-  $('updateBtn').hidden = !grid.approximate && project.chord_version >= 2;
+  $('updateBtn').hidden = !grid.approximate && project.chord_version >= 3;
   $('editNotesBtn').hidden = editing;
   $('editNotesBtn').textContent = t(part === 'drums' ? 'editHits' : 'editNotes');
   $('editLyricsBtn').hidden = part !== 'vocals';
@@ -210,14 +215,14 @@ function downloadScore(list) {
   const written = list.filter((p) => quantOf(p).length).map((p) => {
     const kind = PARTS[p].fretted ? prefs.scoreKind : 'staff';
     return {
-      part: p, name: t(p), notes: quantOf(p), staff: kind !== 'tab', showTab: kind !== 'staff', ...(kind !== 'staff' && { tab: tabOf(p), tuning: tuningOf(p) }),
+      part: p, name: t(p), feel: feelOf(p), notes: quantOf(p), staff: kind !== 'tab', showTab: kind !== 'staff', ...(kind !== 'staff' && { tab: tabOf(p), tuning: tuningOf(p) }),
       words: p === 'vocals' ? phrases.flatMap((x) => x.words) : null,
     };
   });
   if (!written.length) { toast(t('noNotes')); return; }
   const xml = buildMusicXml({
     title: project.title || songName(project.filename), artist: project.artist, date: new Date().toISOString().slice(0, 10),
-    grid, key, bpm: project.bpm, chords: project.chords, sections: project.sections, parts: written,
+    grid, key, swing: t('swing'), bpm: project.bpm, chords: project.chords, sections: project.sections, parts: written,
   });
   saveFile(new Blob([xml], { type: 'application/vnd.recordare.musicxml+xml' }), `${nameOf(project)} - ${list.length > 1 ? t('exScore') : t(part)}.musicxml`.replace(/[<>:"/\\|?*]+/g, '_'));
 }
@@ -264,7 +269,7 @@ function showScore() {
   const fretted = !!PARTS[part].fretted, kind = fretted ? prefs.scoreKind : 'staff';
   const tab = fretted ? tabOf(part) : null;
   score = buildScore({
-    width: scoreWidth(), part, grid, key, notes: quantOf(part), tab, tuning: fretted ? tuningOf(part) : null,
+    width: scoreWidth(), part, grid, feel: feelOf(part), swing: t('swing'), key, notes: quantOf(part), tab, tuning: fretted ? tuningOf(part) : null,
     staff: kind !== 'tab', showTab: kind !== 'staff', labels: prefs.labels, perLine: prefs.perLine,
     chords: project.chords || [], words: part === 'vocals' && phrases.length ? phrases.flatMap((p) => p.words) : null,
   });
@@ -276,7 +281,7 @@ function showScore() {
     el.onclick = (e) => {
       const box = el.getBoundingClientRect(), x = ((e.clientX - box.left) / box.width) * score.width - s.x0;
       const bar = clamp(Math.floor(x / s.barW), 0, score.perLine - 1);
-      seek(grid.timeAt((s.bar + bar + clamp((x - bar * s.barW - s.pad) / (s.barW - s.pad - 4), 0, 0.99)) * grid.perBar));
+      seek(feelOf(part).timeAt((s.bar + bar + clamp((x - bar * s.barW - s.pad) / (s.barW - s.pad - 4), 0, 0.99)) * grid.perBar * BEAT));
     };
     return el;
   });
@@ -286,7 +291,7 @@ function showScore() {
 }
 
 const place = (time) => { const b = Math.max(0, grid.beatAt(time) + 0.02); return `${Math.floor(b / grid.perBar) + 1}.${Math.floor(b % grid.perBar) + 1}`; };
-const placeHit = (time) => { const q = Math.max(0, Math.round(grid.beatAt(time) * 4)); return `${Math.floor(q / 4 / grid.perBar) + 1}.${(Math.floor(q / 4) % grid.perBar) + 1}${['', '¼', '½', '¾'][q % 4]}`; };
+const placeHit = (time) => { const q = feelOf('drums').tickAt(time), beat = Math.floor(q / BEAT); return `${Math.floor(beat / grid.perBar) + 1}.${(beat % grid.perBar) + 1}${{ 3: '¼', 4: '⅓', 6: '½', 8: '⅔', 9: '¾' }[q % BEAT] || ''}`; };
 function showList() {
   const fretted = !!PARTS[part].fretted;
   const rows = part === 'drums'
@@ -651,7 +656,7 @@ function followLyrics(now) {
 }
 
 function followScore(now) {
-  const beat = Math.max(0, grid.beatAt(now)), bar = Math.floor(beat / grid.perBar);
+  const beat = Math.max(0, feelOf(part).written(now) / BEAT), bar = Math.floor(beat / grid.perBar);
   const i = clamp(Math.floor(bar / score.perLine), 0, score.systems.length - 1), s = score.systems[i];
   put('system', i, () => { score.elements[i].append(score.cursor); follow(score.elements[i]); });
   const x = s.x0 + (bar - s.bar) * s.barW + s.pad + (beat / grid.perBar - bar) * (s.barW - s.pad - 4);
@@ -689,6 +694,7 @@ function showEditBar() {
   $('editTools').hidden = !n;
   $('stringTools').hidden = !tab;
   $('lengthTools').hidden = inGrid();
+  $('noteTriplet').setAttribute('aria-pressed', !!n && feelOf(part).kind(Math.floor((inGrid() ? feelOf(part).tickAt(n.start) : feelOf(part).startOf(n)) / BEAT)) === TRIPLET);
   $('pitchCap').textContent = t(tab ? 'c_fret' : inGrid() ? 'c_hit' : 'ePitch');
   $('noteAdd').textContent = t(inGrid() ? 'eAddHit' : 'eAdd');
   $('noteAdd').title = t('eAddHint');
@@ -700,7 +706,7 @@ function showEditBar() {
 function useNotes(p, notes, pick) {
   if (p === 'bass' || p === 'drums') { (prefs.songs[project.id] ??= {}).phase ??= grid.phase; savePrefs(); } // bar 1 was found from these: keep it
   if (p === 'drums') project.drums = notes; else project.notes = { ...project.notes, [p]: notes };
-  for (const name of Object.keys(cache)) if (name.split(' ')[1] === p) delete cache[name];
+  for (const name of Object.keys(cache)) if (name.split(' ')[1] === p || !/^(notes|auto|range|all|hits) /.test(name)) delete cache[name]; // the rhythm of one part counts for the others
   picked = pick; part = p;
   saveNotes(p);
   showPart();
@@ -732,7 +738,7 @@ function changeNote(change, join) {
   if (next.midi !== old.midi) hear(next.midi);
 }
 const held = (notes, was, note) => (inTab()
-  ? holdPlaces(notes, tabOf(part), [was, note && { time: prefs.snap ? snapTime(grid, note.start) : note.start, string: note.string }].filter(Boolean)) : notes);
+  ? holdPlaces(notes, tabOf(part), [was, note && { time: prefs.snap ? snapTime(feelOf(part), note.start) : note.start, string: note.string }].filter(Boolean)) : notes);
 const hear = (midi) => midi != null && engine.pluck(midi).catch(() => {});
 const onString = (note, s) => { const f = note.midi - tuningOf(part).open[s]; return f >= 0 && f <= MAX_FRET; };
 /** The same for the selected drum hit: change({ piece, start }) returns where it goes. */
@@ -750,12 +756,33 @@ const movePitch = (step, join) => (inGrid() ? changeHit((o) => otherDrum(o.piece
 const moveString = (step) => changeNote((o) => {
   for (let s = o.string + step; tuningOf(part).open[s] != null; s += step) if (onString(o, s)) return { ...o, string: s };
 });
-const moveNote = (step, join) => (inGrid() ? changeHit : changeNote)((o) => shiftNote(o, grid, step, project.duration), join);
-const sizeNote = (step, join) => !inGrid() && changeNote((o) => stretchNote(o, grid, step, project.duration), join);
+const moveNote = (step, join) => (inGrid() ? changeHit : changeNote)((o) => shiftNote(o, feelOf(part), step, project.duration), join);
+const sizeNote = (step, join) => !inGrid() && changeNote((o) => stretchNote(o, feelOf(part), step, project.duration), join);
 function deleteNote() {
   const n = shownNote();
   if (n && inGrid()) commit(putHit(drumsOf(), n, null).drums, null);
   else if (n) commit(held(removeNotes(project.notes[part], targetsOf(n, picked)), { time: n.start }), null);
+}
+
+/** Makes the beat of the selected note a triplet, or straight again, by moving its notes. The rhythm is then found from them. */
+function toggleTriplet() {
+  const n = shownNote();
+  if (!n) return;
+  const feel = feelOf(part), placed = (x) => (inGrid() ? feel.tickAt(x.start) : feel.startOf(x));
+  const from = (inGrid() ? hitsOf() : notesOf(part)).map((x) => ({ x, q: placed(x) })), mine = (from.find(({ x }) => x.src.some((s) => n.src.includes(s))) || from[0]).q;
+  const beat = Math.floor(mine / BEAT), here = from.filter(({ q }) => Math.floor(q / BEAT) === beat);
+  const places = redivide(here.map(({ q }) => q % BEAT), feel.kind(beat) !== TRIPLET);
+  if (!places) { toast(t('eNoTriplet')); return; }
+  const ends = [...new Set(places.values()), BEAT], at = (place) => Math.round(grid.timeAt(beat + place / BEAT) * 1000) / 1000;
+  let list = contentOf(part), pick = null;
+  for (const { x, q } of here) {
+    const place = places.get(q % BEAT), start = at(place), next = at(ends.find((p) => p > place));
+    if (inGrid()) { const r = putHit(list, x, { piece: x.piece, start }); list = r.drums; if (x.src.includes(picked)) pick = r.key; continue; }
+    const old = joined(x.src), long = feel.endOf(x) >= (beat + 1) * BEAT;
+    const r = putNote(list, x.src, { ...old, start, end: long ? Math.max(old.end, next) : next });
+    list = r.notes; if (x.src.some((s) => n.src.includes(s))) pick = r.note;
+  }
+  commit(pick && !inGrid() ? held(list, { time: n.start }, { ...pick, string: n.s ?? pick.string }) : list, pick);
 }
 
 let typed = null; // the fret digit typed last, in case a second one follows
@@ -769,7 +796,7 @@ function typeFret(digit) {
 
 /** `spot` is { midi }, in TAB also { string }, and { piece } for drums. A note that is already there is selected instead. */
 function addNote(time, spot) {
-  time = clamp(prefs.snap ? snapTime(grid, time) : time, 0, project.duration - 0.05);
+  time = clamp(prefs.snap ? snapTime(feelOf(part), time) : time, 0, project.duration - 0.05);
   const row = (n) => (inGrid() ? n.piece === spot.piece : inTab() ? n.s === spot.string : n.midi === spot.midi), list = shownNotes().filter(row);
   const there = list.find((n) => Math.abs(n.start - time) < 0.04);
   if (there) { pickNote(there); return; }
@@ -785,7 +812,7 @@ function addHere() {
   const time = engine.time(), like = shownNote() || nearest(shownNotes(), time);
   engine.pause(); refreshPlay();
   // Next to notes that already sound there: the nearest free string, or the next free pitch up
-  const at = prefs.snap ? snapTime(grid, time) : time, there = shownNotes().filter((n) => Math.abs(n.start - at) < 0.04);
+  const at = prefs.snap ? snapTime(feelOf(part), time) : time, there = shownNotes().filter((n) => Math.abs(n.start - at) < 0.04);
   if (inGrid()) {
     const from = DRUMS.indexOf(like?.piece ?? 'kick'), free = DRUMS.filter((p) => !there.some((n) => n.piece === p));
     const piece = free.sort((a, b) => Math.abs(DRUMS.indexOf(a) - from) - Math.abs(DRUMS.indexOf(b) - from))[0];
@@ -821,7 +848,7 @@ function dragNote(e, x, y) {
   pickNote(hit.note);
   const n = hit.note, old = inGrid() ? { piece: n.piece, start: n.start, end: n.start } : joined(targetsOf(n, picked)), row0 = v.rowAt(y), tab = inTab();
   let next = null;
-  const snap = (time) => (prefs.snap ? snapTime(grid, time) : time);
+  const snap = (time) => (prefs.snap ? snapTime(feelOf(part), time) : time);
   cv.onpointermove = (ev) => {
     const dx = ev.offsetX - x, dy = ev.offsetY - y;
     if (!next && Math.hypot(dx, dy) < 4) return;
@@ -835,7 +862,7 @@ function dragNote(e, x, y) {
       else if (tuningOf(part).open[n.s + rows] != null && onString(old, n.s + rows)) next.string = n.s + rows; // same pitch, other string
     }
     ghost = inGrid() ? { ...next, end: next.start + 0.09 } : { ...next, s: next.string, f: tab && next.midi - tuningOf(part).open[next.string] };
-    if (tab && prefs.snap) { ghost.start = snapTime(grid, next.start); ghost.end = Math.max(ghost.start + 0.05, snapTime(grid, next.end)); }
+    if (tab && prefs.snap) { ghost.start = snapTime(feelOf(part), next.start); ghost.end = Math.max(ghost.start + 0.05, snapTime(feelOf(part), next.end)); }
     invalidate();
   };
   cv.onpointerup = cv.onpointercancel = (ev) => {
@@ -847,6 +874,8 @@ function dragNote(e, x, y) {
   return true;
 }
 
+/** The last place in the rhythm that is not after `time`. */
+const before = (time) => { const feel = feelOf(part), q = feel.tickAt(time); return feel.timeAt(feel.timeAt(q) > time + 1e-6 ? feel.step(q, -1) : q); };
 let pressed = { at: -1e9, x: 0, y: 0 };
 /** A click beside the notes: deselects, and the second one of a double-click adds a note. */
 function clickEmpty(x, y) {
@@ -856,7 +885,7 @@ function clickEmpty(x, y) {
   const scene = liveScene(), v = layout($('live'), scene, engine.time(), prefs.zoom), time = v.timeAt(x), row = v.rowAt(y);
   if (x < v.left) return;
   if (inGrid()) { if (y >= v.top && y <= v.bottom) addNote(time, { piece: DRUMS[row] }); return; }
-  if (!inTab()) { addNote(prefs.snap ? grid.timeAt(Math.floor(grid.beatAt(time) * 4) / 4) : time, { midi: row }); return; }
+  if (!inTab()) { addNote(prefs.snap ? before(time) : time, { midi: row }); return; }
   addNote(time, { string: row, midi: tuningOf(part).open[row] + (nearest(tabOf(part).filter((n) => n.s === row), time)?.f ?? 0) });
 }
 
@@ -867,6 +896,7 @@ function editKey(e) {
   if (e.code === 'Comma' || e.code === 'Period') { pickNext(e.code === 'Period' ? 1 : -1); return true; }
   if (e.code === 'KeyN') { addHere(); return true; }
   if (!shownNote()) return false;
+  if (e.code === 'KeyT') { toggleTriplet(); return true; }
   if (e.code === 'Delete' || e.code === 'Backspace') deleteNote();
   else if (!step) return false;
   else if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') (e.shiftKey ? sizeNote : moveNote)(step, e.repeat);
@@ -1538,6 +1568,8 @@ $('dark').onchange = (e) => setting(() => { prefs.dark = e.target.checked; showP
 $('scoreKind').onclick = (e) => { const v = e.target.dataset.v; if (v) setting(() => { prefs.scoreKind = v; showChoices(); }); };
 const barSetting = (change) => { change((prefs.songs[project.id] ??= {})); savePrefs(); refreshSong(); showChoices(); };
 $('perBar').onclick = (e) => { const n = Number(e.target.dataset.n); if (n) barSetting((s) => { s.perBar = n; delete s.phase; }); };
+$('feelSel').onchange = (e) => barSetting((s) => { s.feel = Math.max(0, HOW.indexOf(e.target.value)); });
+$('noteTriplet').onclick = toggleTriplet;
 $('barLeft').onclick = () => barSetting((s) => { s.phase = (grid.phase + grid.perBar - 1) % grid.perBar; });
 $('barRight').onclick = () => barSetting((s) => { s.phase = (grid.phase + 1) % grid.perBar; });
 $('againBtn').onclick = $('updateBtn').onclick = retranscribe;
@@ -1569,6 +1601,8 @@ $('viewMenu').ontoggle = () => showChoices();
 function showPaper() { $('paper').classList.toggle('dark', prefs.dark); $('parts').classList.toggle('dark', prefs.dark); theme = null; }
 function showChoices() {
   for (const b of $('scoreKind').children) b.setAttribute('aria-pressed', b.dataset.v === prefs.scoreKind);
+  $('feelSel').replaceChildren(...HOW.map((how) => h('option', { value: how }, how === 'auto' && project && feelOf(part).swung ? `${t('fe_auto')}: ${t('swing')}` : t(`fe_${how}`))));
+  $('feelSel').value = HOW[prefs.songs[project?.id]?.feel] || 'auto';
   $('perBar').replaceChildren(...[2, 3, 4, 5, 6, 7].map((n) => h('button', { data: { n }, 'aria-pressed': String(grid?.perBar === n) }, String(n))));
 }
 $('printBtn').onclick = () => print();
@@ -1644,7 +1678,7 @@ function showText() {
     [t('k_space'), 'k_play'], ['← →', 'k_bars'], ['Home', 'k_start'], [t('k_ruler'), 'k_rulerDo'], ['[  ]', 'k_loop'], ['L', 'k_loopOn'],
     ['1 – 6', 'k_part'], ['M  S', 'k_ms'], ['−  +', 'k_speed'], ['C', 'k_click'], ['I', 'k_countIn'], ['T', 'k_trainer'], ['K', 'k_chord'], ['E', 'k_edit'], null,
     ['↑ ↓', 'k_pitch'], ['0 – 9', 'k_fret'], ['Shift + ↑ ↓', 'k_string'], ['← →', 'k_move'], ['Shift + ← →', 'k_length'], [',  .', 'k_pick'],
-    ['N', 'k_add'], ['Delete', 'k_delete'], ['Ctrl + Z, Y', 'k_undo'],
+    ['N', 'k_add'], ['T', 'k_triplet'], ['Delete', 'k_delete'], ['Ctrl + Z, Y', 'k_undo'],
   ].flatMap((row) => (row ? [h('dt', {}, row[0]), h('dd', {}, t(row[1]))] : [h('dt', { className: 'head' }, t('k_editing'))])));
   chooseFile(file);
   setZoom(prefs.zoom);

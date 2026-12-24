@@ -51,6 +51,7 @@ button { cursor: pointer; }
 .btn:disabled, .key:disabled { opacity: .5; cursor: default; }
 .btn.lit { background: var(--lamp); color: var(--lamp-ink); }
 .btn.lit:hover { background: #ffd673; }
+.btn[aria-pressed="true"], .editbar .row .btn[aria-pressed="true"] { background: var(--lamp); color: var(--lamp-ink); }
 .btn.danger { background: var(--needle); color: #2a0702; }
 .btn.danger:hover { background: #ff8674; }
 .btn.big { min-height: 40px; padding: 0 20px; font-size: 16px; }

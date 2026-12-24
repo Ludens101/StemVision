@@ -16,6 +16,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Backing tracks**: download the song without your part as MP3 or WAV, at any speed, whole or just the loop, with a count-in or click if you like.
 - **MusicXML export**: open one part or the whole score in MuseScore, Guitar Pro or Sibelius, with staff, TAB, chords, lyrics and sections as on screen.
 - **Transpose**: up to 7 semitones up or down. Sound, notes, TAB, chords, MIDI, MusicXML and backing tracks all move; drums keep their sound and the saved song keeps its key.
+- **Triplets and swing**: found beat by beat from all parts and written properly in the score, TAB and MusicXML. Make a beat a triplet by hand with one key, or set the rhythm of the whole song under *View*.
 - **Speed trainer**: repeats a loop and plays it a little faster each time, for example from 60% to 100% in steps of 5%.
 - **Sections**: name the verse, chorus or solo, then jump there or loop it with a click.
 - **Backups**: save one song (*Download → Back up this song*) or all of them (*Library*) as a `.stemvision` file with the audio and everything you edited, and restore it here or on another computer. Restoring only adds songs, it never changes one you have.
@@ -37,7 +38,7 @@ The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also 
   - Supports `htdemucs_6s` (**Vocals, Guitar, Bass, Drums, Piano, Other**) and `htdemucs` (4-stem fast mode).
   - Interactive DAW-style mixer with per-stem volume, **Solo / Mute**, mini waveforms, and one-click WAV export.
 - **Polyphonic Pitch & MIDI Transcription (`Basic Pitch ONNX`)**
-  - Transcribes every melodic stem (Vocals, Guitar, Bass, Piano, Other) into timestamped MIDI notes.
+  - Transcribes every melodic stem (Vocals, Guitar, Bass, Piano, Other) into timestamped MIDI notes, then moves each start onto the attack heard in the audio.
   - Exports individual `.mid` files per instrument, with the song's real tempo, bar lines and key, so they line up in a DAW or notation program.
 - **Viterbi DP Guitar & Bass Tablature Engine**
   - Dynamic programming fingering solver minimizes hand jumps and avoids unplayable chord stretches (>4 frets).
@@ -138,7 +139,7 @@ StemVision/
 │   ├── studio/          # Current UI, plain HTML/CSS/JS modules, no build step
 │   │   ├── index.html, studio.css
 │   │   └── js/          # app (page logic), engine + worklet (audio), music (beats, spelling, fingering),
-│   │                    # edit (changing notes), live (scrolling view), score (written score), musicxml, i18n (EN/UA texts)
+│   │                    # edit (changing notes), live (scrolling view), score (written score), musicxml, rhythm (triplets, swing), i18n (EN/UA texts)
 │   └── index_old.html   # Old UI, unchanged, served at /old
 ├── tests/               # python -m unittest discover tests (UI tests need Edge or Chrome)
 ├── requirements.txt     # Python dependencies

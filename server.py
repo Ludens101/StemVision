@@ -585,6 +585,7 @@ class Note(BaseModel):
     end: float = Field(ge=0, allow_inf_nan=False)
     velocity: int = Field(90, ge=1, le=127)
     edited: bool = False  # made or changed by hand
+    sharp: Optional[float] = Field(None, ge=0, le=1000)  # how clear its attack is in the audio
     string: Optional[int] = Field(None, ge=0, le=5)  # TAB line chosen by hand, 0 is the highest string
 
     @model_validator(mode="after")
@@ -610,6 +611,8 @@ def api_update_notes(project_id: str, part: str, payload: NotesUpdate):
         note = {"midi": n.midi, "note": midi_to_name(n.midi), "start": n.start, "end": n.end, "velocity": n.velocity}
         if n.edited:
             note["edited"] = True
+        if n.sharp is not None:
+            note["sharp"] = n.sharp
         if n.string is not None:
             note["string"] = n.string
         notes.append(note)

@@ -4,10 +4,12 @@
 <pre id="result">running</pre>
 <script type="module">
 // Tests of the studio's music logic. test_frontend.py runs this page in a hidden browser.
-import { History, holdPlaces, joined, moveChord, moveTo, putChord, putHit, putNote, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
+import { History, holdPlaces, joined, moveChord, moveTo, putChord, putHit, putNote, redivide, removeNotes, shiftNote, stretchNote, targetsOf } from '/static/studio/js/edit.js';
 import { layout, noteAt } from '/static/studio/js/live.js';
 import { buildMusicXml } from '/static/studio/js/musicxml.js';
-import { Grid, Key, TUNINGS, detectTuning, fingering, mergeRepeats, quantize, transposeSong } from '/static/studio/js/music.js';
+import { Grid, Key, TUNINGS, detectTuning, fingering, mergeRepeats, quantize, transposeSong, writeRhythm } from '/static/studio/js/music.js';
+import { buildScore } from '/static/studio/js/score.js';
+import { Feel, attacks, findFeel } from '/static/studio/js/rhythm.js';
 
 const N = (midi, start, end, more) => ({ midi, start, end, velocity: 90, ...more });
 const same = (got, want) => {
@@ -15,12 +17,13 @@ const same = (got, want) => {
   if (a !== b) throw new Error(`got ${a}, expected ${b}`);
 };
 const grid = new Grid({ bpm: 120, duration: 20, beats: Array.from({ length: 40 }, (_, i) => i / 2) }, { phase: 0 });
+const plain = new Feel(grid);
 const std = TUNINGS.guitar.std;
-const tab = (notes) => fingering(quantize(mergeRepeats(notes, 0.5), grid, true), std, 'auto');
+const tab = (notes) => fingering(quantize(mergeRepeats(notes, 0.5), plain, true), std, 'auto');
 
 /** Reads a MusicXML file back, strictly: checks the order of elements and that every voice fills its bar. */
 const ORDER = {
-  note: 'chord pitch unpitched rest duration tie instrument voice type dot stem notehead staff notations lyric',
+  note: 'chord pitch unpitched rest duration tie instrument voice type dot time-modification stem notehead staff notations lyric',
   attributes: 'divisions key time staves clef staff-details', harmony: 'root kind degree offset staff', direction: 'direction-type offset staff sound',
   'score-partwise': 'work identification part-list part', 'score-part': 'part-name score-instrument midi-instrument', clef: 'sign line clef-octave-change',
 };
@@ -32,17 +35,18 @@ function readXml(text) {
     if (at.includes(-1) || at.some((x, i) => i && x < at[i - 1])) throw new Error(`${tag}: ${[...el.children].map((c) => c.tagName)}`);
   }
   const num = (el, sel) => Number(el.querySelector(sel)?.textContent ?? 0);
-  const types = { whole: 16, half: 8, quarter: 4, eighth: 2, '16th': 1 };
+  const types = { whole: 48, half: 24, quarter: 12, eighth: 6, '16th': 3 };
   return [...doc.getElementsByTagName('part')].map((part) => {
-    const size = num(part, 'beats') * 4, notes = [], open = new Map(), harmony = [], lyrics = [];
+    const size = num(part, 'beats') * 12, notes = [], open = new Map(), harmony = [], lyrics = [];
     [...part.children].forEach((bar, b) => {
-      let q = 0, start = 0;
+      let q = 0, start = 0, tuplet = false;
       for (const el of bar.children) {
         if (el.tagName === 'harmony') harmony.push([b * size + q + num(el, 'offset'), el.querySelector('root-step').textContent + '#'.repeat(num(el, 'root-alter')) + el.querySelector('kind').getAttribute('text')]);
         if (el.tagName === 'backup') { same(q, size); q -= num(el, 'duration'); same(q, 0); }
         if (el.tagName !== 'note') continue;
         const len = num(el, 'duration'), type = el.querySelector('type');
-        if (type) same(types[type.textContent] * (el.querySelector('dot') ? 1.5 : 1), len);
+        if (type) same(types[type.textContent] * (el.querySelector('dot') ? 1.5 : 1) * (el.querySelector('time-modification') ? 2 / 3 : 1), len);
+        for (const x of el.querySelectorAll('tuplet')) { same(!!el.querySelector('time-modification'), true); same(tuplet, x.getAttribute('type') === 'stop'); tuplet = !tuplet; }
         if (!el.querySelector('chord')) { start = q; q += len; }
         if (el.querySelector('lyric')) lyrics.push([b * size + start, el.querySelector('lyric text').textContent]);
         if (el.querySelector('rest')) continue;
@@ -53,24 +57,85 @@ function readXml(text) {
         if (ties.includes('stop')) { const from = open.get(id); same(from.end, note.q); from.end = note.end; if (!ties.includes('start')) open.delete(id); }
         else { notes.push(note); if (ties.includes('start')) open.set(id, note); }
       }
-      same(q, size);
+      same([q, tuplet], [size, false]);
     });
     same(open.size, 0);
     return { notes, harmony, lyrics, bars: part.children.length };
   });
 }
 
+/** A bar as text: start:length, r for a rest, * for a tied note, 3 for a triplet. */
+const bar = (items) => items.map((x) => `${x.q}:${x.len}${x.notes ? '' : 'r'}${x.tied ? '*' : ''}${x.tri ? '3' : ''}`).join(' ');
+const played = (beats, more) => beats.map((b) => N(40, b / 2, b / 2 + 0.1, more)); // the test grid has a beat every 0.5 s
+const jitter = (list, by = 0.012) => list.map((n, i) => { const d = by * Math.sin(i * 12.9898); return { ...n, start: Math.max(0, n.start + d), end: n.end + d }; });
+
 const tests = {
+  'triplets are written as triplets and everything adds up'() {
+    const feel = new Feel(grid, { kinds: [0, 1, 0, 1, 1, 1] });
+    const write = (notes) => writeRhythm(quantize(notes, feel, false), feel);
+    // straight eighths, a full triplet, a quarter, then a triplet that starts with a rest
+    const a = write([N(40, 0, 0.25), N(40, 0.25, 0.5), N(40, 0.5, 0.66), N(40, 0.667, 0.83), N(40, 0.833, 1), N(40, 1, 1.25), N(40, 1.667, 2)]);
+    same(bar(a[0]), '0:6 6:6 12:43 16:43 20:43 24:6 30:6r 36:4r3 40:83');
+    same(a[0].filter((x) => x.tri).map((x) => x.tuplet || ''), ['start', '', 'stop', 'start', 'stop']);
+    // a quarter-note triplet over two beats, and a long note through a triplet beat
+    const b = write([N(40, 2, 2.333), N(40, 2.333, 2.667), N(40, 2.667, 3), N(41, 3, 5)]);
+    same(bar(b[1]), '0:83 8:83 16:83 24:24');
+    same(bar(b[2]), '0:24* 24:12r 36:12r');
+    same(b[1].map((x) => x.tuplet || ''), ['start', '', 'stop', '']);
+    // a note that ends inside a triplet stops there
+    same(bar(write([N(40, 1, 1.667), N(40, 1.667, 2)])[0]), '0:12r 12:12r 24:12 36:4*3 40:83');
+    for (const x of [a, b]) x.forEach((items) => same(items.reduce((q, i) => { same(i.q, q); return q + i.len; }, 0), 48));
+  },
+  'scores with triplets, swing and drums are drawn'() {
+    const feel = new Feel(grid, { kinds: [2, 1, 0, 1], ratio: 0.66, swung: true }), notes = [N(40, 0, 0.3), N(47, 0.33, 0.5), N(45, 0.5, 0.66), N(64, 0.833, 1), N(45, 1.5, 1.8)].map((n) => ({ ...n, src: [n] }));
+    const o = { width: 1000, grid, feel, swing: 'Swing <', key: new Key('E minor'), labels: true, perLine: 0, chords: [{ chord: 'E5', start: 0, end: 2 }], words: [{ start: 0.3, word: 'a' }] };
+    const count = (score, text) => { const all = score.systems.map((x) => x.svg).join(''); if (/NaN|undefined/.test(all)) throw new Error(all.match(/.{60}(NaN|undefined)/)[0]); return all.match(text)?.length || 0; };
+    const frets = fingering(quantize(notes, feel, true), std, 'auto');
+    for (const [staff, showTab] of [[true, false], [true, true], [false, true]]) {
+      const score = buildScore({ ...o, part: 'guitar', notes: quantize(notes, feel, false), tab: frets, tuning: std, staff, showTab });
+      same([count(score, /lbl"[^>]*>3</g) >= 2, count(score, /Swing &lt;/g)], [true, 1]);
+    }
+    const hits = [0, 0.5, 0.667, 0.833].map((start) => ({ piece: 'snare', start, q0: feel.tickAt(start), q1: feel.step(feel.tickAt(start), 1) }));
+    same(count(buildScore({ ...o, part: 'drums', words: null, notes: hits, staff: true, showTab: false }), /lbl"[^>]*>3</g), 1);
+  },
+  'ticks and seconds agree in every kind of beat'() {
+    const feel = new Feel(grid, { kinds: [0, 1, 2], ratio: 0.65, swung: true });
+    same([0.02, 0.13, 0.66, 0.84, 1.0, 1.32, 1.49, 1.62].map((t) => feel.tickAt(t)), [0, 3, 16, 20, 24, 30, 36, 39]);
+    for (const q of [0, 3, 9, 12, 16, 20, 24, 30, 36]) { same(feel.tickAt(feel.timeAt(q)), q); same(Math.round(feel.written(feel.timeAt(q))), q); }
+    same([feel.step(9, 1), feel.step(12, 1), feel.step(20, 2), feel.step(24, -1), feel.step(36, -1), feel.step(12, -1)], [12, 16, 30, 20, 30, 9]);
+  },
+  'triplets and swing are heard, and not where there are none'() {
+    const eighths = Array.from({ length: 64 }, (_, i) => i / 4), hear = (notes, how) => findFeel(grid, { bass: attacks(jitter(notes)) }, how).bass;
+    const sure = { sharp: 3 }, count = (feel) => feel.kinds.filter((k) => k === 1).length;
+    const straight = hear([...played(eighths.map((b) => b * 2).filter((b) => b < 32), sure)]);
+    same([straight.swung, count(straight)], [false, 0]);
+    const sixteenths = hear(played(Array.from({ length: 128 }, (_, i) => i / 4), sure));
+    same([sixteenths.swung, count(sixteenths)], [false, 0]);
+    const mixed = hear(played(Array.from({ length: 32 }, (_, b) => (b >= 8 && b < 16 ? [b, b + 1 / 3, b + 2 / 3] : [b, b + 0.5])).flat(), sure));
+    same([mixed.swung, mixed.kinds.map((k, b) => (k === 1 ? b : -1)).filter((b) => b >= 0)], [false, [8, 9, 10, 11, 12, 13, 14, 15]]);
+    const shuffle = played(Array.from({ length: 32 }, (_, b) => (b === 20 ? [b, b + 1 / 3, b + 2 / 3] : [b, b + 2 / 3])).flat(), sure), swing = hear(shuffle);
+    same([swing.swung, swing.kind(20), swing.kind(5)], [true, 1, 2]);
+    same(bar(writeRhythm(quantize(shuffle, swing, false), swing)[0]), '0:6 6:6 12:6 18:6 24:6 30:6 36:6 42:6');
+    same([hear(shuffle, 'triplets').swung, hear(shuffle, 'plain').kinds.length], [false, 0]);
+  },
+  'a beat is made a triplet and straight again'() {
+    const to = (list, triplet) => { const m = redivide(list, triplet); return m && list.map((p) => m.get(p)); };
+    same([to([0, 3, 6], true), to([0, 6], true), to([6, 9], true), to([0, 3, 6, 9], true), to([0], true)], [[0, 4, 8], [0, 8], [4, 8], null, null]);
+    same([to([0, 4, 8], false), to([0, 8], false), to([4], false)], [[0, 3, 9], [0, 9], [3]]);
+    // moved by hand, three notes are enough to be heard as a triplet among straight eighths
+    const notes = [...played([0, 0.5, 1, 1.5, 3, 3.5, 4, 4.5], { sharp: 3 }), ...played([2, 2 + 1 / 3, 2 + 2 / 3], { edited: true })];
+    same(findFeel(grid, { bass: attacks(notes) }).bass.kinds.slice(0, 5), [0, 0, 1, 0, 0]);
+  },
   'the MusicXML file holds the same music as the screen'() {
-    const raw = [N(40, 0, 0.9), N(47, 0, 0.9), N(64, 1.125, 3.6), N(61, 5, 5.12), N(45, 7.75, 8.6)], notes = quantize(raw, grid, false), frets = tab(raw);
+    const raw = [N(40, 0, 0.9), N(47, 0, 0.9), N(64, 1.125, 3.6), N(61, 5, 5.12), N(45, 7.75, 8.6)], notes = quantize(raw, plain, false), frets = tab(raw);
     const words = [{ start: 0.02, word: 'R&B' }, { start: 1.1, word: '<go>' }, { start: 4.0, word: 'far' }];
     const [guitar, drums, piano] = readXml(buildMusicXml({
       title: 'A & <B>', artist: 'Ї', date: '2026-01-01', grid, key: new Key('E minor'), bpm: 120, sections: [{ start: 2, name: 'Solo' }],
       chords: [{ chord: 'E5', start: 0, end: 1 }, { chord: 'F#m7', start: 1.25, end: 3 }, { chord: 'N.C.', start: 3, end: 4 }, { chord: 'Aadd9', start: 4, end: 8 }],
       parts: [
-        { part: 'guitar', name: 'Guitar', notes, tab: frets, tuning: std, staff: true, showTab: true, words },
-        { part: 'drums', name: 'Drums', staff: true, notes: [{ piece: 'kick', start: 0, q0: 0, q1: 1 }, { piece: 'hihat', start: 0, q0: 0, q1: 1 }, { piece: 'snare', start: 0.5, q0: 4, q1: 5 }] },
-        { part: 'piano', name: 'Piano', staff: true, notes: quantize([N(72, 1, 2), N(41, 1, 2)], grid, false) },
+        { part: 'guitar', feel: plain, name: 'Guitar', notes, tab: frets, tuning: std, staff: true, showTab: true, words },
+        { part: 'drums', feel: plain, name: 'Drums', staff: true, notes: [{ piece: 'kick', start: 0, q0: 0, q1: 3 }, { piece: 'hihat', start: 0, q0: 0, q1: 3 }, { piece: 'snare', start: 0.5, q0: 12, q1: 15 }] },
+        { part: 'piano', feel: plain, name: 'Piano', staff: true, notes: quantize([N(72, 1, 2), N(41, 1, 2)], plain, false) },
       ],
     }));
     const line = (list) => list.map((n) => `${n.q} ${n.midi}`).sort();
@@ -78,11 +143,11 @@ const tests = {
     same(line(guitar.notes.filter((n) => n.staff === 1)), want);
     same(line(guitar.notes.filter((n) => n.staff === 2)), want);
     for (const n of guitar.notes.filter((x) => x.staff === 2)) same(std.open[n.string - 1] + n.fret, n.midi);
-    same(guitar.notes.find((n) => n.midi === 64).end, 29);
+    same(guitar.notes.find((n) => n.midi === 64).end, 87);
     same([drums.harmony, piano.harmony], [[], []]);
-    same(guitar.harmony, [[0, 'E5'], [10, 'F#m7'], [32, 'Aadd9']]);
-    same(guitar.lyrics, [[0, 'R&B'], [9, '<go>']]);
-    same(line(drums.notes), ['0 hihat', '0 kick', '4 snare']);
+    same(guitar.harmony, [[0, 'E5'], [30, 'F#m7'], [96, 'Aadd9']]);
+    same(guitar.lyrics, [[0, 'R&B'], [27, '<go>']]);
+    same(line(drums.notes), ['0 hihat', '0 kick', '12 snare']);
     same(piano.notes.map((n) => [n.midi, n.staff]), [[72, 1], [41, 2]]);
     same([guitar.bars, drums.bars, piano.bars], [5, 5, 5]);
   },
@@ -99,17 +164,17 @@ const tests = {
   'an edited note is never joined, dropped or lost'() {
     const raw = [N(50, 1, 1.2), N(50, 1.21, 1.26, { edited: true, velocity: 1 }), N(50, 1.27, 1.5)];
     same(mergeRepeats(raw, 0.5).length, 3);
-    const fused = quantize(mergeRepeats([N(50, 1, 1.4), N(50, 1.01, 1.4, { edited: true })], 0.5), grid, true);
+    const fused = quantize(mergeRepeats([N(50, 1, 1.4), N(50, 1.01, 1.4, { edited: true })], 0.5), plain, true);
     same([fused.length, fused[0].src.length], [1, 2]);
     same(targetsOf(fused[0], fused[0].src[1]).length, 1);
     same(targetsOf(fused[0], fused[0].src[0]).map((n) => !!n.edited), [false]);
   },
   'moving follows the beats and stays inside the song'() {
-    same(shiftNote(N(50, 1.01, 1.4), grid, 1, 20).start, 1.125);
-    same(shiftNote(N(50, 0, 0.4), grid, -1, 20).start, 0);
+    same(shiftNote(N(50, 1.01, 1.4), plain, 1, 20).start, 1.125);
+    same(shiftNote(N(50, 0, 0.4), plain, -1, 20).start, 0);
     same(moveTo(N(50, 1, 2), 19.5, 20), N(50, 19.5, 20));
-    same(stretchNote(N(50, 1, 1.5), grid, 1, 20).end, 1.625);
-    same(stretchNote(N(50, 1, 1.125), grid, -1, 20).end, 1.125);
+    same(stretchNote(N(50, 1, 1.5), plain, 1, 20).end, 1.625);
+    same(stretchNote(N(50, 1, 1.125), plain, -1, 20).end, 1.125);
   },
   'a string chosen by hand is kept'() {
     for (let s = 2; s < 6; s++) same(tab([N(55, 1, 1.4, { edited: true, string: s })]).map((n) => [n.s, n.f]), [[s, 55 - std.open[s]]]);

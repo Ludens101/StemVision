@@ -99,6 +99,23 @@ class Midi(unittest.TestCase):
         self.assertEqual([(round(n.start, 1), round(n.end, 1)) for n in got], [(1.0, 1.5), (1.5, 2.5)])
 
 
+class Starts(unittest.TestCase):
+    def test_note_starts_move_onto_the_attack(self):
+        sr, true = 22050, [0.5 + 0.37 * i for i in range(12)]
+        t = np.arange(sr * 6) / sr
+        y = sum(np.sin(2 * np.pi * 196 * (t - s)) * np.exp(-6 * (t - s)) * (t >= s) for s in true)
+        off = [0.03 * (-1) ** i for i in range(12)]
+        notes = [{"midi": 55, "start": round(s + d, 3), "end": round(s + 0.3, 3), "velocity": 90} for s, d in zip(true, off)]
+        notes.append({"midi": 55, "start": 5.5, "end": 5.8, "velocity": 90})  # nothing is struck here
+        got = pipeline.sharpen_starts(notes, y.astype(np.float32), sr)
+        for n, s in zip(got, true):
+            self.assertAlmostEqual(n["start"], s, delta=0.012)
+            self.assertGreater(n["sharp"], 1)
+            self.assertGreater(n["end"], n["start"])
+        self.assertEqual(got[-1], notes[-1])
+        self.assertEqual(pipeline.sharpen_starts([], y, sr), [])
+
+
 class Chords(unittest.TestCase):
     """A made-up song at 100 BPM whose chords are known."""
 
