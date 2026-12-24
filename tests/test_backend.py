@@ -18,6 +18,7 @@ from fastapi import HTTPException, UploadFile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backing
 import pipeline
+import sections
 import server
 
 SR = 44100
@@ -97,6 +98,53 @@ class Midi(unittest.TestCase):
         notes = [{"midi": 40, "start": 1.0, "end": 2.0}, {"midi": 40, "start": 1.5, "end": 2.5}]
         got = self.read(pipeline.build_midi(self.song(notes={"bass": notes}), "bass")).instruments[0].notes
         self.assertEqual([(round(n.start, 1), round(n.end, 1)) for n in got], [(1.0, 1.5), (1.5, 2.5)])
+
+
+class Sections(unittest.TestCase):
+    FORM = [("intro", 4), ("verse", 8), ("chorus", 8), ("verse", 8), ("chorus", 8), ("instrumental", 8), ("chorus", 8)]
+
+    def make(self, folder, first=0.0):
+        """120 BPM, 4 beats a bar: verses quiet, choruses loud, bright and with the same words."""
+        rate, rng, bar = 8000, np.random.default_rng(1), 2.0
+        size = int((sum(n for _, n in self.FORM) * bar + first) * rate)
+        audio = {p: rng.normal(0, 0.001, size) for p in ("drums", "guitar", "bass", "vocals")}
+        lyrics, at, unique = [], 0, 0
+        for kind, length in self.FORM:
+            drums, guitar, sung = {"intro": (0, 0.3, 0), "verse": (0.3, 0.2, 0.5), "chorus": (0.6, 0.6, 0.6), "instrumental": (0.6, 0.6, 0)}[kind]
+            a, z = int((at * bar + first) * rate), int(((at + length) * bar + first) * rate)
+            x = np.arange(z - a) / rate
+            audio["drums"][a:z] += rng.normal(0, 0.4, z - a) * drums * np.exp(-(x % 0.5) * (5 if drums > 0.5 else 30))
+            audio["guitar"][a:z] += np.tanh(np.sin(2 * np.pi * 220 * x) * (5 if guitar > 0.5 else 1)) * guitar
+            audio["bass"][a:z] += np.sin(2 * np.pi * 70 * x) * 0.4
+            audio["vocals"][a:z] += np.sin(2 * np.pi * 330 * x) * sung
+            for i in range(length * 4 if sung else 0):
+                unique += 1
+                t = at * bar + first + i * 0.5
+                lyrics.append({"word": f"again{i}" if kind == "chorus" else f"new{unique}", "start": t, "end": t + 0.4})
+            at += length
+        (Path(folder) / "stems").mkdir()
+        for p, y in audio.items():
+            sf.write(f"{folder}/stems/{p}.flac", np.clip(y, -1, 1), rate)
+        return {"duration": size / rate, "bpm": 120.0, "beats": [first + 0.5 * i for i in range(at * 4 + 1)], "stems": list(audio),
+                "notes": {}, "drums": {}, "lyrics": [{"words": lyrics}]}
+
+    def test_a_known_song_form_is_found(self):
+        for first in (0.0, 0.7):
+            with tempfile.TemporaryDirectory() as d:
+                got = sections.find_sections(Path(d), self.make(d, first), 4, first)
+            self.assertEqual([s["kind"] for s in got], [k for k, _ in self.FORM])
+            bars = np.cumsum([0] + [n for _, n in self.FORM[:-1]])
+            want = [0.0] + [b * 2.0 + first for b in bars[1:]]
+            np.testing.assert_allclose([s["start"] for s in got], want, atol=0.01)
+
+    def test_songs_without_much_to_go_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "stems").mkdir()
+            data = {"duration": 60.0, "bpm": 120.0, "beats": [], "stems": ["bass"], "notes": {}, "lyrics": []}
+            self.assertEqual(sections.find_sections(Path(d), data), [])  # no audio saved
+            sf.write(f"{d}/stems/bass.flac", np.zeros(60 * 8000), 8000)
+            self.assertLessEqual({s["kind"] for s in sections.find_sections(Path(d), data)}, {"intro", "part", "outro"})
+            self.assertEqual(sections.find_sections(Path(d), {**data, "duration": 5.0}), [])
 
 
 class Cymbals(unittest.TestCase):

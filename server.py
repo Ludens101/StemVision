@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, model_validator, field_validator
 
 from backing import make_backing_track
 from backup import BackupError, clean_settings, read_backup, restore_song, unpacked_size, write_backup
+from sections import find_sections
 from pipeline import (
     BASE_DIR,
     DRUM_MIDI,
@@ -566,6 +567,19 @@ class Section(BaseModel):
 
 class SectionsUpdate(BaseModel):
     sections: List[Section] = Field(max_length=200)
+
+
+@app.get("/api/projects/{project_id}/suggest-sections")
+def api_suggest_sections(
+    project_id: str, per_bar: int = Query(4, ge=2, le=7), downbeat: Optional[float] = Query(None, ge=0, allow_inf_nan=False),
+):
+    """Where sections seem to start, and what they seem to be. Saves nothing."""
+    pdir = PROJECTS_DIR / _safe_id(project_id)
+    meta_file = pdir / "analysis.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    return {"sections": find_sections(pdir, data, per_bar, downbeat)}
 
 
 @app.post("/api/projects/{project_id}/sections")

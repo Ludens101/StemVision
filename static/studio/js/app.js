@@ -529,6 +529,7 @@ function showSections() {
     return h('button', { title: s.name, onclick: () => goToSection(i), style: `left:${(a / project.duration) * 100}%;width:calc(${((b - a) / project.duration) * 100}% - 1px)` }, s.name);
   }));
   $('sectionEdit').hidden = !project.sections?.length;
+  $('sectionFind').hidden = !!project.sections?.length;
   delete drawn.section;
   invalidate();
 }
@@ -551,10 +552,27 @@ function openSections(add) {
   if (!project) return;
   const rows = (project.sections || []).map(sectionRow);
   $('sectionNames').replaceChildren(...t('sectionNames').split(', ').map((value) => h('option', { value })));
-  $('sectionsError').textContent = '';
+  $('sectionsError').textContent = $('sectionsFound').textContent = '';
+  guessing(false);
   $('sectionRows').replaceChildren(...rows);
   $('sectionsDlg').showModal();
   if (add) addSection();
+}
+function guessing(busy) { $('sectionGuess').disabled = busy; $('sectionGuess').textContent = t(busy ? 'sectionGuessing' : 'sectionGuess'); }
+/** Fills the editor with what the server hears. Nothing changes before it is saved. */
+async function guessSections() {
+  const { id } = project;
+  guessing(true);
+  $('sectionsError').textContent = $('sectionsFound').textContent = '';
+  try {
+    const { sections } = await api(`/api/projects/${id}/suggest-sections?per_bar=${grid.perBar}&downbeat=${firstBarLine().toFixed(3)}`);
+    if (project?.id !== id || !$('sectionsDlg').open) return;
+    const count = (kind) => sections.filter((s) => s.kind === kind).length, seen = {};
+    const name = ({ kind }) => { seen[kind] = (seen[kind] || 0) + 1; return count(kind) > 1 ? `${t(`se_${kind}`)} ${seen[kind]}` : t(`se_${kind}`); };
+    if (sections.length > 1) $('sectionRows').replaceChildren(...sections.map((s) => sectionRow({ start: s.start, name: name(s) })));
+    $('sectionsFound').textContent = t(sections.length > 1 ? 'sectionsFound' : 'sectionsNone');
+  } catch (err) { $('sectionsError').textContent = t('error', { msg: err.message }); }
+  guessing(false);
 }
 /** A new row for the bar that is playing. If one starts there already: that one, or with `more` a row 8 bars after the last. */
 function addSection(more) {
@@ -1531,6 +1549,8 @@ $('keyNow').onclick = () => setShift(0);
 $('trainer').onclick = toggleTrainer;
 $('sectionAdd').onclick = () => openSections(true);
 $('sectionEdit').onclick = () => openSections(false);
+$('sectionFind').onclick = () => { openSections(false); guessSections(); };
+$('sectionGuess').onclick = guessSections;
 $('sectionMore').onclick = () => addSection(true);
 $('loopA').onclick = () => loopEdge('a');
 $('loopB').onclick = () => loopEdge('b');

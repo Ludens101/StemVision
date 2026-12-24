@@ -215,6 +215,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--lamp); width: 
 #sections button.now { background: var(--panel-hi); border-left-color: var(--lamp); color: var(--lamp); }
 
 .checks { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+
+.found { margin: 0; color: var(--lamp); } .found:empty { display: none; }
 #sectionRows { display: grid; gap: 8px; }
 .section-row { display: grid; grid-template-columns: auto 76px minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 #ruler { cursor: col-resize; overflow: hidden; touch-action: none; }
@@ -324,6 +326,7 @@ legend { padding: 0 0 4px; font-size: 13px; }
   .lane:not(.ruler) { height: 62px; }
   .strip { flex-wrap: wrap; align-content: center; gap: 3px 6px; padding: 0 8px; }
   .ruler .strip { flex-wrap: nowrap; } .ruler .link { white-space: nowrap; }
+  #sectionFind { display: none; }
   .strip:has(#sectionEdit:not([hidden])) #sectionAdd { display: none; } /* no room for both; the editor can add too */
   .strip .name i, .strip .meter { display: none; }
   .strip input[type="range"] { width: 48px; }
@@ -334,6 +337,8 @@ legend { padding: 0 0 4px; font-size: 13px; }
   .chords, .knob:has(#volume) { display: none; } /* the sheet shows the chords, the phone has volume keys */
 }
 @media (max-width: 520px) { /* library: buttons below the name */
+  .section-row { grid-template-columns: auto 58px minmax(0, 1fr) auto; }
+  .section-row .btn { font-size: 0; padding: 0 12px; } .section-row .btn::before { content: '×'; font-size: 18px; }
   .song-row { flex-wrap: wrap; gap: 0 8px; padding-bottom: 10px; } .song-row .open { flex-basis: 100%; }
   .folder-head { flex-wrap: wrap; gap: 0 8px; padding-top: 4px; padding-bottom: 6px; }
   .folder-head .toggle { flex-basis: 100%; } .folder-head .row, .song-row .row { flex-wrap: wrap; }

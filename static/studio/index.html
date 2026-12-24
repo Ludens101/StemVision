@@ -128,7 +128,7 @@
           <div class="wave" id="ruler"></div>
         </div>
         <div class="lane ruler">
-          <div class="strip"><button class="link" id="sectionAdd" data-t="sectionAdd"></button><button class="link" id="sectionEdit" data-t="sectionEdit"></button></div>
+          <div class="strip"><button class="link" id="sectionAdd" data-t="sectionAdd"></button><button class="link" id="sectionFind" data-t="sectionFind"></button><button class="link" id="sectionEdit" data-t="sectionEdit"></button></div>
           <div class="wave" id="sections"></div>
         </div>
         <div id="stems"></div>
@@ -225,7 +225,8 @@
       <div class="dlg-head"><h2 data-t="sections"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
       <p class="hint" data-t="sectionsHint"></p>
       <div id="sectionRows"></div>
-      <div><button type="button" class="btn" id="sectionMore" data-t="sectionAdd"></button></div>
+      <p class="found" id="sectionsFound" role="status"></p>
+      <div class="row"><button type="button" class="btn" id="sectionMore" data-t="sectionAdd"></button><button type="button" class="btn" id="sectionGuess"></button></div>
       <datalist id="sectionNames"></datalist>
       <p class="error" id="sectionsError" role="alert"></p>
       <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="save"></button></div>
