@@ -38,7 +38,6 @@ from pipeline import (
     DRUM_MIDI,
     MODELS_CACHE,
     SEPARATORS,
-    analyze_clean_drums,
     build_midi,
     format_lrc,
     get_hardware_info,
@@ -155,12 +154,6 @@ def _safe_stem(raw: str) -> str:
 @app.get("/")
 def serve_index():
     return FileResponse(str(STATIC_DIR / "studio" / "index.html"))
-
-
-@app.get("/old")
-def serve_old_ui():
-    """The previous single-file UI, kept as it was."""
-    return FileResponse(str(STATIC_DIR / "index_old.html"))
 
 
 @app.get("/api/system")
@@ -323,22 +316,13 @@ def api_list_projects():
     return {"projects": items, "folders": library["folders"]}
 
 
-def _four_pieces(drums: Dict) -> Dict:
-    """The previous UI knows one row for all cymbals."""
-    cymbals = sorted({t for piece in ("hihat", "ride", "crash") for t in drums.get(piece, [])})
-    return {**{p: drums.get(p, []) for p in ("kick", "snare", "toms")}, "hihat": cymbals}
-
-
 @app.get("/api/projects/{project_id}")
-def api_get_project(project_id: str, request: Request):
+def api_get_project(project_id: str):
     pid = _safe_id(project_id)
     meta_file = PROJECTS_DIR / pid / "analysis.json"
     if not meta_file.exists():
         raise HTTPException(status_code=404, detail="Project not found")
-    data = json.loads(meta_file.read_text(encoding="utf-8"))
-    if urlsplit(request.headers.get("referer", "")).path == "/old":
-        data["drums"] = _four_pieces(data.get("drums") or {})
-    return JSONResponse(data)
+    return JSONResponse(json.loads(meta_file.read_text(encoding="utf-8")))
 
 
 @app.delete("/api/projects/{project_id}")
@@ -698,23 +682,6 @@ def api_update_chords(project_id: str, payload: ChordsUpdate):
     chords = [c.model_dump() for c in sorted(payload.chords, key=lambda c: c.start) if c.end > c.start]
     _save_fields(pid, {"chords": chords, "chords_edited": True})
     return {"chords_edited": True}
-
-
-@app.post("/api/projects/{project_id}/reanalyze-drums")
-def api_reanalyze_drums(project_id: str):
-    pid = _safe_id(project_id)
-    pdir = PROJECTS_DIR / pid
-    meta_file = pdir / "analysis.json"
-    drums_wav = stem_file(pdir / "stems", "drums")
-    if not meta_file.exists() or not drums_wav.exists():
-        raise HTTPException(status_code=404, detail="Project or drums stem not found")
-    drums_hits, bpm, first_beat, beats = analyze_clean_drums(drums_wav)
-    return JSONResponse(_update_project(
-        pdir, lambda saved: {
-            "drums": drums_hits, "bpm": bpm, "first_beat": first_beat, "beats": beats,
-            "edited_parts": [p for p in saved.get("edited_parts", []) if p != "drums"],
-        }
-    ))
 
 
 def _file_name_of(pid: str) -> str:

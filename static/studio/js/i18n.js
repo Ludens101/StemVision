@@ -1,4 +1,4 @@
-/* English and Ukrainian texts. The language choice is shared with the old UI. */
+/* English and Ukrainian texts. */
 const TEXT = {
   en: {
     rename: 'Rename song', renameShort: 'Rename', title: 'Title', artist: 'Artist', save: 'Save', renamed: 'Song renamed.', nameHint: 'The file is “{file}”. Leave the title empty to show the file name.',
@@ -24,7 +24,7 @@ const TEXT = {
     sectionFind: 'Find', sectionGuess: 'Find automatically', sectionGuessing: 'Listening…', sectionsFound: 'Suggested from the sound and the lyrics. Correct what is wrong, then save. Cancel keeps everything as it was.', sectionsNone: 'No clear sections found in this song.',
     se_intro: 'Intro', se_verse: 'Verse', se_prechorus: 'Pre-chorus', se_chorus: 'Chorus', se_bridge: 'Bridge', se_instrumental: 'Instrumental', se_break: 'Breakdown', se_outro: 'Outro', se_part: 'Part',
     library: 'Library', newSong: 'New song', sound: 'Sound', more: 'More', language: 'Language', close: 'Close', cancel: 'Cancel',
-    shortcuts: 'Keyboard shortcuts', oldUi: 'Open the old interface',
+    shortcuts: 'Keyboard shortcuts',
     outputDevice: 'Play through', systemDefault: 'System default', deviceN: 'Output {n}', findDevices: 'Show device names', testSound: 'Test sound',
     findDevicesHint: 'The browser only reveals device names after you allow microphone access. Nothing is recorded.',
     hwGpu: 'Analysis runs on {name}, {vram} GB', hwCpu: 'Analysis runs on the processor (no NVIDIA GPU found)',
@@ -99,7 +99,7 @@ const TEXT = {
     sectionFind: 'Знайти', sectionGuess: 'Знайти автоматично', sectionGuessing: 'Слухаю…', sectionsFound: 'Припущення за звуком і текстом. Виправте неточності й збережіть. «Скасувати» залишить усе як було.', sectionsNone: 'Чітких розділів у цій пісні не знайдено.',
     se_intro: 'Вступ', se_verse: 'Куплет', se_prechorus: 'Передприспів', se_chorus: 'Приспів', se_bridge: 'Бридж', se_instrumental: 'Програш', se_break: 'Брейкдаун', se_outro: 'Кінцівка', se_part: 'Частина',
     library: 'Бібліотека', newSong: 'Нова пісня', sound: 'Звук', more: 'Ще', language: 'Мова', close: 'Закрити', cancel: 'Скасувати',
-    shortcuts: 'Клавіші керування', oldUi: 'Відкрити старий інтерфейс',
+    shortcuts: 'Клавіші керування',
     outputDevice: 'Відтворювати через', systemDefault: 'Системний пристрій', deviceN: 'Вихід {n}', findDevices: 'Показати назви', testSound: 'Перевірити звук',
     findDevicesHint: 'Браузер показує назви пристроїв лише після дозволу на мікрофон. Нічого не записується.',
     hwGpu: 'Аналіз виконує {name}, {vram} ГБ', hwCpu: 'Аналіз виконує процесор (відеокарту NVIDIA не знайдено)',

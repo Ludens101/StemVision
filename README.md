@@ -28,8 +28,6 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Compact songs**: audio is stored as FLAC, about a quarter of the size with identical sound. *Library → Make songs smaller* converts songs saved by earlier versions, and checks every file before the original goes.
 - **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
 
-The previous interface is kept unchanged at **http://127.0.0.1:8000/old** (also under *More*).
-
 ---
 
 ## Features
@@ -139,11 +137,10 @@ StemVision/
 ├── backup.py            # Backup files: writing, checking and restoring them
 ├── backing.py           # Backing tracks: mixing, speed change without pitch change, metronome click
 ├── static/
-│   ├── studio/          # Current UI, plain HTML/CSS/JS modules, no build step
-│   │   ├── index.html, studio.css
-│   │   └── js/          # app (page logic), engine + worklet (audio), music (beats, spelling, fingering),
-│   │                    # edit (changing notes), live (scrolling view), score (written score), musicxml, rhythm (triplets, swing), i18n (EN/UA texts)
-│   └── index_old.html   # Old UI, unchanged, served at /old
+│   └── studio/          # UI, plain HTML/CSS/JS modules, no build step
+│       ├── index.html, studio.css
+│       └── js/          # app (page logic), engine + worklet (audio), music (beats, spelling, fingering),
+│                        # edit (changing notes), live (scrolling view), score (written score), musicxml, rhythm (triplets, swing), i18n (EN/UA texts)
 ├── tests/               # python -m unittest discover tests (UI tests need Edge or Chrome)
 ├── requirements.txt     # Python dependencies
 ├── setup.bat            # Windows automated environment installer

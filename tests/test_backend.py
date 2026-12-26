@@ -311,9 +311,6 @@ class Cymbals(unittest.TestCase):
         self.assertGreaterEqual(len(got["ride"]), 17)
         self.assertLessEqual(len(got["hihat"]), 1)
 
-    def test_the_old_ui_gets_all_cymbals_in_one_row(self):
-        self.assertEqual(server._four_pieces({"kick": [1], "hihat": [2.0], "crash": [1.0, 2.0], "ride": [3.0]}), {"kick": [1], "snare": [], "toms": [], "hihat": [1.0, 2.0, 3.0]})
-
 
 class Starts(unittest.TestCase):
     def test_note_starts_move_onto_the_attack(self):
@@ -526,12 +523,6 @@ class Projects(unittest.TestCase):
                 server.DrumsUpdate(drums=bad)
         with mock.patch.dict(server.JOBS, {"x": {"project_id": "aaaa", "status": "running"}}), self.assertRaises(HTTPException):
             server.api_update_drums("aaaa", server.DrumsUpdate(drums={}))
-        (self.dir / "aaaa" / "stems").mkdir()
-        (self.dir / "aaaa" / "stems" / "drums.wav").touch()
-        with mock.patch.object(server, "analyze_clean_drums", return_value=({"kick": [3.0]}, 90, 0, [])):
-            server.api_reanalyze_drums("aaaa")
-        saved = json.loads(meta.read_text(encoding="utf-8"))
-        self.assertEqual((saved["drums"], saved["edited_parts"]), ({"kick": [3.0]}, []))
 
     def test_bad_note_edits_change_nothing(self):
         meta, _ = self.melodic_song()

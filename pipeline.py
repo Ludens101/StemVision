@@ -968,7 +968,7 @@ def analyze_clean_drums(drums_wav: Path) -> Tuple[Dict[str, List[float]], float,
         if y_rest is not None:
             bpm, beats = track_beats(y_rest, sr, hop)
     bpm = bpm or 120.0
-    # Pulse offset within one beat, for the constant grid of the old UI
+    # Pulse offset within one beat, for the constant grid of songs without beats
     first_beat = round(beats[0] % (60.0 / bpm), 3) if beats else 0.0
 
     band = (freqs >= 6200) & (freqs <= 15500)

@@ -211,7 +211,7 @@ export function quantize(notes, feel, snap) {
 
 /**
  * Chooses a string and fret for every note (Viterbi): the cheapest path through the playable shapes,
- * where moving the hand, wide stretches and high frets cost extra. Same model as the old UI.
+ * where moving the hand, wide stretches and high frets cost extra.
  * A note with a `string` chosen by hand stays on it, as long as the tuning has that note there.
  */
 export const MAX_FRET = 21;
