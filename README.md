@@ -23,7 +23,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 - **Folders**: sort songs into folders in the *Library*. Drag a song onto a folder or use the button next to it; deleting a folder keeps its songs.
 - **Song names**: give a song a proper title and artist in the *Library*; downloads use them too.
 - **Real bar lines**: bars follow the beats of the performance instead of one fixed tempo.
-- **Transcribe again**: rewrites the notes, drums, beats and chords of a saved song from its separated audio in seconds, without touching the lyrics. Notes and chords you edited by hand can be kept. Songs analyzed with an earlier version offer this with one click; otherwise it is under *View*.
+- **Analyze again**: recognizes the notes, drums, beats, chords and lyrics of a saved song once more from its separated audio, for example after an update. The round arrow in the *Library* does it for one song, *Analyze all songs again* for all of them in one go. What you corrected by hand can be kept.
 - **Edit notes**: fix what the AI got wrong in TAB or on the piano roll. Drag a note, type a fret, move it to another string, add or delete notes, with undo. Every change is saved at once and shows up in the TAB, the score and the MIDI files. Drum hits can be corrected the same way. After one hit is moved to another drum, the rest of its run can follow with one click.
 - **Compact songs**: audio is stored as FLAC, about a quarter of the size with identical sound. *Library → Make songs smaller* converts songs saved by earlier versions, and checks every file before the original goes.
 - **Keyboard control**: see *More → Keyboard shortcuts*. English and Ukrainian.
@@ -50,6 +50,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
   - Clean `@media print` CSS for crisp **Print / Save as PDF** output. Click any system or row to jump playback directly to that bar.
 - **Word-by-Word Karaoke & Lyrics Editor (`Faster-Whisper`)**
   - Automatic vocal transcription with word-level timestamps, inline lyrics editing, and `.lrc` export.
+  - *Recognize lyrics* on the Vocals part reads a saved song again with another model or language.
 - **Practice & Playback Tools**
   - Synchronized multi-stem Web Audio playback, **30–150%** pitch-preserving speed control, **A–B loop**, metronome, audio output device selector (`setSinkId`), test tone, and persistent local project library.
 - **Bilingual Interface (`EN | UA`)**
@@ -64,7 +65,7 @@ The studio opens on the sheet you play from, with all parts lined up below it on
 3. **Note Transcription** — Runs Spotify's **Basic Pitch** (`nmp.onnx`) via ONNX Runtime on each melodic stem.
 4. **Drum & Rhythm Analysis** — Extracts BPM, downbeat alignment, and 4-piece multi-label drum hits from the isolated drum stem.
 5. **Key & Chord Detection** — Estimates the key (Krumhansl-Schmuckler), and one chord per half beat from the transcribed notes, the CQT spectrum and the bass, smoothed with Viterbi.
-6. **Vocal Lyrics** — Runs **Faster-Whisper** (`small`, `medium`, `large-v3-turbo`, or `base`) on the isolated vocal stem with word timestamps.
+6. **Vocal Lyrics** — Runs **Faster-Whisper** (`large-v3`, `large-v3-turbo`, `medium`, `small` or `base`; *Automatic* picks one by language and hardware) on each sung phrase, with word timestamps. With a graphics card every phrase is read three times, with more or less of the band behind the voice, and the best supported reading is kept.
 
 ---
 
@@ -133,6 +134,7 @@ StemVision/
 ├── server.py            # FastAPI backend, REST API, audio/MIDI/LRC streaming & export
 ├── pipeline.py          # Local AI pipeline (Demucs, Basic Pitch ONNX, Faster-Whisper, Drums, Chords)
 ├── roformer.py          # The BS-RoFormer separation model and its download
+├── lyrics.py            # Recognizes the words: finds the sung phrases, compares several readings
 ├── sections.py          # Suggests where verses, choruses and other sections start
 ├── backup.py            # Backup files: writing, checking and restoring them
 ├── backing.py           # Backing tracks: mixing, speed change without pitch change, metronome click

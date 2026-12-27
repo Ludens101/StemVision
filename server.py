@@ -46,6 +46,7 @@ from pipeline import (
     run_full_pipeline,
     shrink_stem,
     stem_file,
+    transcribe_lyrics,
     write_json_atomic,
     write_midi_files,
 )
@@ -98,12 +99,14 @@ def _start_job(
     job_id: str, project_id: str, kind: str, filename: str, ui_lang: str, message: str,
     work: Callable[[Callable[[float, str], None]], None],
     on_failure: Optional[Callable[[], None]] = None,
+    songs: Optional[List[str]] = None,
 ):
     """Queues work(progress). progress(percent, message) raises once the user has cancelled the job."""
     uk = (ui_lang == "uk")
     job = JOBS[job_id] = {
         "job_id": job_id,
         "project_id": project_id,
+        "songs": songs or [],
         "kind": kind,
         "filename": filename,
         "status": "queued",
@@ -343,11 +346,14 @@ def api_delete_project(project_id: str):
     return {"deleted": pid}
 
 
+WHISPER_MODELS = ("auto", "tiny", "base", "small", "medium", "large-v3-turbo", "large-v3")
+
+
 @app.post("/api/analyze")
 async def api_analyze(
     file: UploadFile = File(...),
     demucs_model: str = Form("htdemucs_6s"),
-    whisper_model: str = Form("small"),
+    whisper_model: str = Form("auto"),
     language: str = Form("auto"),
     use_gpu: bool = Form(True),
     ui_lang: str = Form("en"),
@@ -355,8 +361,8 @@ async def api_analyze(
 ):
     if demucs_model not in SEPARATORS:
         demucs_model = "htdemucs_6s"
-    if whisper_model not in ("tiny", "base", "small", "medium", "large-v3-turbo"):
-        whisper_model = "small"
+    if whisper_model not in WHISPER_MODELS:
+        whisper_model = "auto"
     if not re.fullmatch(r"auto|[a-z]{2,3}", language):
         language = "auto"
 
@@ -422,42 +428,104 @@ def _update_project(pdir: Path, change: Callable[[Dict], Dict]) -> Dict:
     return data
 
 
-@app.post("/api/projects/{project_id}/retranscribe")
-def api_retranscribe(project_id: str, ui_lang: str = "en", keep_edited: bool = True):
-    """Notes and chords edited by hand are kept, unless keep_edited is false."""
-    pid = _safe_id(project_id)
+class Again(BaseModel):
+    songs: List[str] = Field(min_length=1, max_length=10000)
+    notes: bool = True  # also drums, beats and chords
+    lyrics: bool = True
+    keep_edited: bool = True  # what was corrected by hand stays
+    whisper_model: Literal[WHISPER_MODELS] = "auto"
+    ui_lang: str = "en"
+
+
+def _analyze_again(pid: str, order: Again, progress: Callable[[float, str], None]):
+    """progress(0..1, what)"""
+    uk = order.ui_lang == "uk"
     pdir = PROJECTS_DIR / pid
-    meta_file = pdir / "analysis.json"
-    if not meta_file.exists():
-        raise HTTPException(status_code=404, detail="Project not found")
-    _refuse_if_busy(pid)
-    data = json.loads(meta_file.read_text(encoding="utf-8"))
+    data = json.loads((pdir / "analysis.json").read_text(encoding="utf-8"))
     missing = [s for s in data["stems"] if not stem_file(pdir / "stems", s).exists()]
     if missing:
-        raise HTTPException(status_code=409, detail=f"Saved audio is missing: {', '.join(missing)}")
+        raise RuntimeError(f"бракує збереженого звуку: {', '.join(missing)}" if uk else f"saved audio is missing: {', '.join(missing)}")
+    share = 0.5 if order.notes and order.lyrics else 1.0
+    fresh, words = {}, None
+    if order.notes:
+        fresh = retranscribe_project(pdir, data, lambda pct, what: progress(share * pct / 100, what), order.ui_lang)
+    if order.lyrics and not (order.keep_edited and data.get("lyrics_edited")):
+        what = "Розпізнавання тексту пісні..." if uk else "Recognizing the lyrics..."
+        progress(1 - share, what)
+        language = data.get("language") if data.get("language") != "unknown" else None
+        words, sung_in, used = transcribe_lyrics(
+            pdir, data["stems"], order.whisper_model, language, True, lambda done: progress(1 - share + share * done, what)
+        )
 
-    def _work(progress):
-        fresh = retranscribe_project(pdir, data, progress, ui_lang)
-
-        def _merge(saved: Dict) -> Dict:
-            edited = saved.get("edited_parts", []) if keep_edited else []
-            notes = {**fresh["notes"], **{part: saved["notes"][part] for part in edited if part != "drums"}}
-            merged = {**fresh, "notes": notes, "edited_parts": edited, "chords_edited": False}
+    def _merge(saved: Dict) -> Dict:
+        merged = dict(fresh)
+        if fresh:
+            edited = saved.get("edited_parts", []) if order.keep_edited else []
+            merged["notes"] = {**fresh["notes"], **{part: saved["notes"][part] for part in edited if part != "drums"}}
+            merged |= {"edited_parts": edited, "chords_edited": False}
             if "drums" in edited:
                 merged["drums"] = saved["drums"]
-            if keep_edited and saved.get("chords_edited"):
+            if order.keep_edited and saved.get("chords_edited"):
                 merged |= {"chords": saved["chords"], "chords_edited": True}
-            return merged
+        if words and not (order.keep_edited and saved.get("lyrics_edited")):  # finding none keeps the old ones
+            merged |= _new_lyrics(saved, words, sung_in, used)
+        return merged
 
-        _update_project(pdir, _merge)
+    saved = _update_project(pdir, _merge)
+    if saved.get("lyrics"):
+        (pdir / "lyrics.lrc").write_text(format_lrc(saved["lyrics"]), encoding="utf-8")
 
+
+def _new_lyrics(saved: Dict, words: List[Dict], language: str, model: str) -> Dict:
+    return {
+        "lyrics": words, "language": language, "whisper_model": model, "lyrics_edited": False,
+        "warnings": [w for w in saved.get("warnings", []) if w != "lyrics_failed"],
+    }
+
+
+@app.post("/api/again")
+def api_analyze_again(order: Again):
+    """Recognizes saved songs once more from their separated audio, one after another in a single job."""
+    pids = list(dict.fromkeys(_safe_id(s) for s in order.songs))
+    names = {}
+    for pid in pids:
+        if not (PROJECTS_DIR / pid / "analysis.json").exists():
+            raise HTTPException(status_code=404, detail="Project not found")
+        _refuse_if_busy(pid)
+        names[pid] = _file_name_of(pid)
+    if not (order.notes or order.lyrics):
+        raise HTTPException(status_code=400, detail="Nothing to do")
+    uk, many = order.ui_lang == "uk", len(pids) > 1
     job_id = uuid.uuid4().hex[:12]
+
+    def _work(progress):
+        failed = []
+        for i, pid in enumerate(pids):
+            JOBS[job_id]["project_id"] = pid  # the others can be edited or deleted meanwhile
+
+            def _step(done: float, what: str):
+                head = f"{i + 1} {'з' if uk else 'of'} {len(pids)}, {names[pid]}: " if many else ""
+                progress(3 + 95 * (i + done) / len(pids), head + what)
+
+            try:
+                _analyze_again(pid, order, _step)
+            except JobCancelled:
+                raise
+            except Exception as e:
+                if not many:
+                    raise
+                traceback.print_exc()
+                failed.append(names[pid])
+        done = f"Пісень оновлено: {len(pids) - len(failed)}." if uk else f"Songs updated: {len(pids) - len(failed)}."
+        if failed:
+            done += (" Не вдалося оновити: " if uk else " Could not update: ") + ", ".join(failed) + "."
+        progress(99, done)
+
     _start_job(
-        job_id, pid, "retranscribe", data["filename"], ui_lang,
-        "Очікує в черзі..." if ui_lang == "uk" else "Waiting in the queue...",
-        _work,
+        job_id, "" if many else pids[0], "again", "" if many else names[pids[0]], order.ui_lang,
+        "Очікує в черзі..." if uk else "Waiting in the queue...", _work, songs=pids,
     )
-    return {"job_id": job_id}
+    return {"job_id": job_id, "songs": pids}
 
 
 @app.post("/api/shrink")
@@ -585,9 +653,43 @@ def api_update_lyrics(project_id: str, payload: LyricsUpdate):
     pid = _safe_id(project_id)
     pdir = PROJECTS_DIR / pid
     lyrics = [ln.model_dump() for ln in payload.lyrics]
-    _save_fields(pid, {"lyrics": lyrics})
+    _save_fields(pid, {"lyrics": lyrics, "lyrics_edited": True})
     (pdir / "lyrics.lrc").write_text(format_lrc(lyrics), encoding="utf-8")
     return {"ok": True}
+
+
+@app.post("/api/projects/{project_id}/lyrics/again")
+def api_recognize_lyrics(
+    project_id: str, whisper_model: str = "auto", language: str = Query("auto", pattern=r"^(auto|[a-z]{2,3})$"),
+    use_gpu: bool = True, ui_lang: str = "en",
+):
+    """Reads the words once more from the saved audio and replaces the lyrics. Finding none keeps the old ones."""
+    pid = _safe_id(project_id)
+    pdir = PROJECTS_DIR / pid
+    if not (pdir / "analysis.json").exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    if whisper_model not in WHISPER_MODELS:
+        raise HTTPException(status_code=400, detail="Unknown model")
+    _refuse_if_busy(pid)
+    if not stem_file(pdir / "stems", "vocals").exists():
+        raise HTTPException(status_code=409, detail="Saved audio is missing: vocals")
+    data = json.loads((pdir / "analysis.json").read_text(encoding="utf-8"))
+    uk = ui_lang == "uk"
+
+    def _work(progress):
+        def _step(done: float):
+            progress(8 + 90 * done, "Розпізнавання тексту пісні..." if uk else "Recognizing the lyrics...")
+
+        _step(0)
+        lyrics, sung_in, used = transcribe_lyrics(pdir, data["stems"], whisper_model, language, use_gpu, _step)
+        if not lyrics:
+            raise RuntimeError("слів не знайдено, текст залишився як був" if uk else "no words were found, so the lyrics stay as they were")
+        _save_fields(pid, _new_lyrics(data, lyrics, sung_in, used))
+        (pdir / "lyrics.lrc").write_text(format_lrc(lyrics), encoding="utf-8")
+
+    job_id = uuid.uuid4().hex[:12]
+    _start_job(job_id, pid, "lyrics", data["filename"], ui_lang, "Очікує в черзі..." if uk else "Waiting in the queue...", _work)
+    return {"job_id": job_id}
 
 
 class Note(BaseModel):

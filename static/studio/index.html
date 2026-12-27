@@ -62,6 +62,7 @@
           <button class="link" id="updateBtn" data-t="outdated"></button>
           <div class="actions">
             <button class="btn" id="editNotesBtn" data-t="editNotes"></button>
+            <button class="btn" id="hearLyricsBtn" data-t="hearLyrics"></button>
             <button class="btn" id="editLyricsBtn" data-t="editLyrics"></button>
             <button class="btn" id="printBtn" data-t="print"></button>
             <details class="menu" id="exportMenu">
@@ -88,7 +89,6 @@
                 </div>
                 <hr />
                 <button class="btn" id="againBtn" data-t="again"></button>
-                <p class="hint" data-t="againHint"></p>
               </div>
             </details>
           </div>
@@ -166,6 +166,7 @@
     <input type="search" id="search" data-t-placeholder="search" />
     <div class="songs" id="songs"></div>
     <div class="disk"><span id="diskUse"></span><button class="btn" id="shrinkBtn" aria-haspopup="dialog" data-t="shrink"></button></div>
+    <button class="btn" id="againAllBtn" aria-haspopup="dialog" data-t="againAll"></button>
     <div class="library-add"><button class="btn" id="backupAllBtn" data-t="backupAll"></button><button class="btn" id="restoreBtn" data-t="restore"></button></div>
     <input type="file" id="restoreFile" accept=".stemvision" hidden />
   </dialog>
@@ -184,16 +185,19 @@
       </fieldset>
       <div class="two">
         <label class="field"><span data-t="lyricsModel"></span>
-          <select id="whisper">
+          <select id="whisper" class="models">
+            <option value="auto" selected data-t="wAuto"></option>
+            <option value="large-v3" data-t="wMax"></option>
             <option value="large-v3-turbo" data-t="wLarge"></option>
             <option value="medium" data-t="wMedium"></option>
-            <option value="small" selected data-t="wSmall"></option>
+            <option value="small" data-t="wSmall"></option>
             <option value="base" data-t="wBase"></option>
           </select></label>
-        <label class="field"><span data-t="sungIn"></span><select id="sungIn"></select></label>
+        <label class="field"><span data-t="sungIn"></span><select id="sungIn" class="sungIn"></select></label>
       </div>
       <label class="field" id="newFolderField"><span data-t="folder"></span><select id="newFolder"></select></label>
       <label class="check"><input type="checkbox" id="gpu" checked /><span data-t="useGpu"></span></label>
+      <p class="hint" data-t="modelHint"></p>
       <p class="hint" data-t="offlineHint"></p>
       <div class="dlg-foot"><button type="submit" class="btn lit big" id="startBtn" data-t="analyze"></button></div>
     </form>
@@ -206,6 +210,19 @@
       <textarea id="lyricsText" spellcheck="false" rows="16"></textarea>
       <p class="error" id="lyricsError" role="alert"></p>
       <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="saveLyrics"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="hearDlg">
+    <form method="dialog" id="hearForm">
+      <div class="dlg-head"><h2 data-t="hearLyrics"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <p class="hint" data-t="hearHint"></p>
+      <div class="two">
+        <label class="field"><span data-t="lyricsModel"></span><select id="hearModel" class="models"></select></label>
+        <label class="field"><span data-t="sungIn"></span><select id="hearIn" class="sungIn"></select></label>
+      </div>
+      <p class="hint" data-t="modelHint"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" data-t="hearStart"></button></div>
     </form>
   </dialog>
 
@@ -306,9 +323,17 @@
   </dialog>
 
   <dialog id="againDlg">
-    <div class="dlg-head"><h2 data-t="again"></h2><button class="btn" data-close data-t="cancel"></button></div>
-    <p id="againText"></p>
-    <div class="dlg-foot"><button class="btn danger" id="againReplace" data-t="againReplace"></button><button class="btn lit" id="againKeep" data-t="againKeep"></button></div>
+    <form method="dialog" id="againForm">
+      <div class="dlg-head"><h2 data-t="again"></h2><button type="button" class="btn" data-close data-t="cancel"></button></div>
+      <p id="againText"></p>
+      <div>
+        <label class="check"><input type="checkbox" id="againNotes" /><span data-t="againNotes"></span></label>
+        <label class="check"><input type="checkbox" id="againLyrics" /><span data-t="againLyrics"></span></label>
+        <label class="check"><input type="checkbox" id="againKeep" /><span data-t="againKeep"></span></label>
+      </div>
+      <p class="hint" data-t="againHint"></p>
+      <div class="dlg-foot"><button type="submit" class="btn lit big" id="againGo" data-t="againGo"></button></div>
+    </form>
   </dialog>
 
   <dialog id="helpDlg">

@@ -296,6 +296,7 @@ legend { padding: 0 0 4px; font-size: 13px; }
 .drop-here { outline: 2px solid var(--lamp); outline-offset: -2px; }
 .moving { opacity: .5; }
 .icon-folder { display: block; width: 18px; height: 16px; background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.8' stroke-linejoin='round' d='M1.5 2.5h5l2 2.5h8v8.5h-15z'/%3E%3C/svg%3E") center / contain no-repeat; }
+.icon-again { display: block; width: 17px; height: 17px; background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath fill='none' stroke='%23000' stroke-width='2' d='M15 9a6 6 0 1 1-2-4.5'/%3E%3Cpath d='M15.5 1v6h-6z'/%3E%3C/svg%3E") center / contain no-repeat; }
 .choices { display: grid; gap: 6px; margin-top: 12px; max-height: 50vh; overflow-y: auto; }
 .choices .btn { text-align: left; overflow-wrap: anywhere; }
 

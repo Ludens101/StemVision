@@ -177,7 +177,7 @@ function showPart() {
   $('updateBtn').hidden = !grid.approximate && project.chord_version >= 5; // CHORD_VERSION in pipeline.py
   $('editNotesBtn').hidden = editing;
   $('editNotesBtn').textContent = t(part === 'drums' ? 'editHits' : 'editNotes');
-  $('editLyricsBtn').hidden = part !== 'vocals';
+  $('editLyricsBtn').hidden = $('hearLyricsBtn').hidden = part !== 'vocals';
   $('printBtn').hidden = m !== 'score';
   for (const el of $('viewMenu').querySelectorAll('[data-for]')) {
     el.hidden = !el.dataset.for.split(' ').every((c) => ({ live, score: m === 'score', fretted }[c]));
@@ -691,7 +691,7 @@ const inTab = () => mode() === 'tab';
 const shownNotes = () => (inGrid() ? hitsOf() : inTab() ? tabOf(part) : notesOf(part));
 /** The selected note as it is on screen now. */
 const shownNote = () => (editing && picked && shownNotes().find((n) => n.src.includes(picked))) || null;
-const songBusy = () => [...jobs.values()].some((j) => j.projectId === project.id && !j.failed);
+const songBusy = () => [...jobs.values()].some((j) => (j.projectId === project.id || j.songs?.includes(project.id)) && !j.failed);
 
 function startEditing() {
   if (!project) return;
@@ -1138,6 +1138,7 @@ function songRow(s) {
       h('small', {}, [clock(s.duration), `${s.bpm} BPM`, new Key(s.key).name, megabytes(s.size), s.copy && t('copyMark')].filter(Boolean).join(' · '))),
     rowActions(name, () => deleteSong(s.id), t('delSure'), [
       h('button', { className: 'btn', title: t('moveTo'), 'aria-label': `${t('moveTo')}: ${name}`, onclick: () => openMove(s) }, h('span', { className: 'icon-folder' })),
+      h('button', { className: 'btn', title: t('again'), 'aria-label': `${t('again')}: ${name}`, onclick: () => openAgain([s.id]) }, h('span', { className: 'icon-again' })),
       h('button', { className: 'btn', 'aria-label': `${t('rename')}: ${name}`, onclick: () => openName(s) }, t('renameShort')),
     ]));
   row.ondragstart = (e) => { draggedSong = s; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', name); row.classList.add('moving'); };
@@ -1177,6 +1178,7 @@ function showSongs() {
   const total = (key) => songs.reduce((n, s) => n + s[key], 0), free = total('can_free');
   $('diskUse').textContent = songs.length ? t('diskUse', { size: megabytes(total('size')) }) : '';
   $('backupAllBtn').hidden = !songs.length;
+  $('againAllBtn').hidden = songs.length < 2 || [...jobs.values()].some((j) => j.kind === 'again' && !j.failed);
   $('shrinkBtn').hidden = !free || [...jobs.values()].some((j) => j.kind === 'shrink');
   $('shrinkText').textContent = t('shrinkText', { size: megabytes(free) });
   if (!found.length && (q || !folders.length)) $('songs').append(h('p', {}, q ? t('noMatch', { q: $('search').value.trim() }) : t('noSongs')));
@@ -1286,6 +1288,7 @@ function openNew(f) {
   chooseFile(f); $('file').value = '';
   if ($('newDlg').open) return;
   // The best one by itself only where it costs neither a download nor a long wait
+  $('whisper').value = prefs.lyricsModel || 'auto';
   $('newForm').elements.demucs.value = prefs.split || (hardware?.best_ready && hardware.cuda_available ? 'bs_roformer' : 'htdemucs_6s');
   $('newFolder').replaceChildren(h('option', { value: '' }, t('folderNone')), ...folders.map((x) => h('option', { value: x.id }, x.name)));
   $('newFolderField').hidden = !folders.length;
@@ -1294,6 +1297,7 @@ function openNew(f) {
 
 const jobName = ({ name, projectId, kind }) => {
   if (kind === 'shrink') return t('shrinkName');
+  if (kind === 'again' && !projectId) return t('againAll');
   const song = songs.find((s) => s.id === projectId);
   return song ? nameOf(song) : songName(name);
 };
@@ -1321,7 +1325,7 @@ function analyze(f) {
     demucs_model: $('newForm').elements.demucs.value, whisper_model: $('whisper').value, language: $('sungIn').value,
     use_gpu: $('gpu').checked && !$('gpu').disabled, ui_lang: lang, folder: $('newFolder').value,
   };
-  prefs.split = options.demucs_model; savePrefs();
+  prefs.split = options.demucs_model; prefs.lyricsModel = options.whisper_model; savePrefs();
   for (const [k, v] of Object.entries(options)) form.append(k, v);
   form.append('file', f);
   upload('/api/analyze', form, f.name, ({ job_id }) => trackJob({ job_id, filename: f.name }));
@@ -1344,9 +1348,10 @@ function upload(path, form, name, done) {
   xhr.send(form);
 }
 
-function trackJob({ job_id: id, filename: name, kind, project_id }) {
+function trackJob({ job_id: id, filename: name, kind, songs: many = [], project_id }) {
+  if (many.length > 1) project_id = ''; // of these, the server tells the one it is at
   jobs.set(id, {
-    name, kind, projectId: project_id,
+    name, kind, songs: many, projectId: project_id,
     cancel: () => { showJob(id, { cancelling: true }); api(`/api/jobs/${id}/cancel`, { method: 'POST' }).catch(() => showJob(id, { cancelling: false })); },
   });
   showJob(id, { message: '', progress: 2 });
@@ -1362,7 +1367,8 @@ function trackJob({ job_id: id, filename: name, kind, project_id }) {
       api('/api/system').then((info) => { hardware = info; showHardware(); }).catch(() => {}); // a model may be there now
       loadSongs().catch(() => {});
       if (kind === 'shrink') toast(job.message);
-      else if (kind === 'retranscribe') updated(project_id, name);
+      else if (kind === 'again') updated(job.songs.includes(project?.id) ? project.id : null, project_id ? t('updated', { name: jobName({ name, projectId: project_id }) }) : job.message);
+      else if (kind === 'lyrics') heardAgain(project_id, name);
       else if (!project || !engine.playing) openProject(id);
       else toast(t('ready', { name: songName(name) }), t('open'), () => openProject(id));
     } else if (job.status === 'error') {
@@ -1474,27 +1480,58 @@ $('lyricsForm').onsubmit = async (e) => {
   toast(t('saved'));
 };
 
-/** Notes, drums and beats once more from the saved stems. Runs as a job, so the song can keep playing. */
-async function retranscribe() {
+// Reading the words once more with another model or language, as a job
+$('hearLyricsBtn').onclick = () => {
+  if (songBusy()) { toast(t('eBusy')); return; }
+  $('hearModel').value = prefs.lyricsModel || 'auto';
+  $('hearIn').value = 'auto';
+  $('hearDlg').showModal();
+};
+$('hearForm').onsubmit = async () => {
+  const { id, filename } = project;
+  prefs.lyricsModel = $('hearModel').value; savePrefs();
+  const options = new URLSearchParams({ whisper_model: prefs.lyricsModel, language: $('hearIn').value, use_gpu: !$('gpu').disabled, ui_lang: lang });
+  try {
+    const { job_id } = await api(`/api/projects/${id}/lyrics/again?${options}`, { method: 'POST' });
+    trackJob({ job_id, filename, kind: 'lyrics', project_id: id });
+  } catch (err) { toast(t('error', { msg: err.message })); }
+};
+async function heardAgain(id, name) {
+  if (project?.id === id) {
+    try {
+      const { lyrics, warnings } = await api(`/api/projects/${id}`);
+      if (project?.id !== id) return;
+      Object.assign(project, { lyrics, warnings });
+      readSong(); showPart();
+    } catch (err) { toast(t('error', { msg: err.message })); return; }
+  }
+  toast(t('heardAgain', { name: jobName({ name, projectId: id }) }));
+}
+
+/** Recognizes songs once more from their saved parts, as one job, so a song can keep playing. */
+function openAgain(ids) {
   $('viewMenu').open = false;
-  if (songBusy()) return;
-  await saving;
-  const mine = [...(project.edited_parts || []), ...(project.chords_edited ? ['chords'] : [])];
-  if (!mine.length) { startAgain(true); return; }
-  $('againText').textContent = t('againText', { parts: mine.map((p) => t(p)).join(', ') });
+  $('againText').textContent = ids.length > 1 ? t('againMany', { n: ids.length }) : t('againOne', { name: jobName({ projectId: ids[0], name: project?.filename }) });
+  for (const id of ['againNotes', 'againLyrics', 'againKeep']) $(id).checked = true;
+  $('againGo').disabled = false;
+  $('againForm').onsubmit = () => startAgain(ids);
   $('againDlg').showModal();
 }
-async function startAgain(keep) {
-  const { id, filename } = project;
-  $('againDlg').close();
-  if (editing) stopEditing();
+async function startAgain(ids) {
+  if (editing && ids.includes(project?.id)) stopEditing();
+  await saving;
+  if (unsaved.size) { toast(t('eSaveFailed', { msg: saveError })); return; }
   try {
-    const { job_id } = await api(`/api/projects/${id}/retranscribe?ui_lang=${lang}&keep_edited=${keep}`, { method: 'POST' });
-    trackJob({ job_id, filename, kind: 'retranscribe', project_id: id });
+    const job = await postJson('/api/again', {
+      songs: ids, notes: $('againNotes').checked, lyrics: $('againLyrics').checked, keep_edited: $('againKeep').checked,
+      whisper_model: prefs.lyricsModel || 'auto', ui_lang: lang,
+    });
+    $('libraryDlg').close();
+    trackJob({ ...job, kind: 'again', filename: songs.find((s) => s.id === ids[0])?.filename, project_id: ids.length > 1 ? '' : ids[0] });
   } catch (err) { toast(t('error', { msg: err.message })); }
 }
 /** Shows new notes in place: the audio is the same, so playback goes on. */
-async function updated(id, name) {
+async function updated(id, message) {
   if (project?.id === id) {
     try {
       const next = await api(`/api/projects/${id}`);
@@ -1506,7 +1543,7 @@ async function updated(id, name) {
       refreshSong();
     } catch (err) { toast(t('error', { msg: err.message })); return; }
   }
-  toast(t('updated', { name: jobName({ name, projectId: id }) }));
+  toast(message);
 }
 function refreshSong() { readSong(); drawRuler(); showLoop(); showPart(); }
 
@@ -1609,14 +1646,14 @@ $('feelSel').onchange = (e) => barSetting((s) => { s.feel = Math.max(0, HOW.inde
 $('noteTriplet').onclick = toggleTriplet;
 $('barLeft').onclick = () => barSetting((s) => { s.phase = (grid.phase + grid.perBar - 1) % grid.perBar; });
 $('barRight').onclick = () => barSetting((s) => { s.phase = (grid.phase + 1) % grid.perBar; });
-$('againBtn').onclick = $('updateBtn').onclick = retranscribe;
+$('againBtn').onclick = $('updateBtn').onclick = () => { if (songBusy()) toast(t('eBusy')); else openAgain([project.id]); };
+$('againAllBtn').onclick = () => openAgain(songs.map((s) => s.id));
+$('againNotes').onchange = $('againLyrics').onchange = () => { $('againGo').disabled = !$('againNotes').checked && !$('againLyrics').checked; };
 $('shrinkBtn').onclick = () => $('shrinkDlg').showModal();
 $('shrinkGo').onclick = async () => {
   $('shrinkDlg').close();
   try { trackJob({ ...(await api(`/api/shrink?ui_lang=${lang}`, { method: 'POST' })), kind: 'shrink' }); showSongs(); } catch (err) { toast(t('error', { msg: err.message })); }
 };
-$('againKeep').onclick = () => startAgain(true);
-$('againReplace').onclick = () => startAgain(false);
 $('editNotesBtn').onclick = startEditing;
 $('editDone').onclick = stopEditing;
 $('pitchDown').onclick = () => movePitch(-1);
@@ -1706,9 +1743,14 @@ addEventListener('keydown', (e) => {
 function showText() {
   translatePage();
   for (const b of $('langSeg').children) b.setAttribute('aria-pressed', b.dataset.lang === lang);
-  const sung = $('sungIn').value || 'auto';
-  $('sungIn').replaceChildren(h('option', { value: 'auto' }, t('detect')), ...songLanguages().map(([id, name]) => h('option', { value: id }, name)));
-  $('sungIn').value = sung;
+  for (const el of document.querySelectorAll('.sungIn')) {
+    const sung = el.value || 'auto';
+    el.replaceChildren(h('option', { value: 'auto' }, t('detect')), ...songLanguages().map(([id, name]) => h('option', { value: id }, name)));
+    el.value = sung;
+  }
+  const model = $('hearModel').value;
+  $('hearModel').replaceChildren(...[...$('whisper').children].map((o) => o.cloneNode(true)));
+  if (model) $('hearModel').value = model;
   $('perLine').replaceChildren(h('option', { value: 0 }, t('autoLine')), ...[1, 2, 3, 4, 6].map((n) => h('option', { value: n }, String(n))));
   $('perLine').value = prefs.perLine;
   $('keys').replaceChildren(...[

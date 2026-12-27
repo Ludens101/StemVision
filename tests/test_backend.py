@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from fastapi import HTTPException, UploadFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import backing
+import lyrics
 import pipeline
 import roformer
 import sections
@@ -312,6 +314,89 @@ class Cymbals(unittest.TestCase):
         self.assertLessEqual(len(got["hihat"]), 1)
 
 
+def said(text, start=0.0, sure=0.9, each=0.4):
+    """A segment as Whisper returns it, one word after another."""
+    words = [mock.Mock(start=start + i * each, end=start + (i + 0.9) * each, word=w, probability=sure) for i, w in enumerate(re.findall(r" ?[^ ]+", text))]
+    return mock.Mock(text=text, words=words)
+
+
+class Lyrics(unittest.TestCase):
+    def words(self, *segments):
+        return lyrics.tidy(segments, 0.0)
+
+    def voice(self, sung, seconds):
+        y = np.zeros(seconds * lyrics.SR, np.float32)
+        for a, b in sung:
+            t = np.arange(int((b - a) * lyrics.SR)) / lyrics.SR
+            y[int(a * lyrics.SR):int(a * lyrics.SR) + len(t)] = 0.3 * np.sin(2 * np.pi * 220 * t)
+        return y
+
+    def test_phrases_are_cut_at_rests_and_fit_whisper(self):
+        parts, level = lyrics.sung_parts(self.voice([(5, 8), (9, 12), (20, 23), (30, 85)], 90))
+        got = lyrics.phrases(parts, level)
+        for (a, b), (x, y) in zip(got[:2], [(5, 12), (20, 23)]):
+            self.assertAlmostEqual(a / 100, x, delta=0.1)
+            self.assertAlmostEqual(b / 100, y, delta=0.1)
+        self.assertTrue(all(b - a <= lyrics.LONGEST for a, b in got))
+        self.assertEqual([b for _, b in got[2:-1]], [a for a, _ in got[3:]])  # nothing of the long one is lost
+        self.assertEqual(lyrics.sung_parts(self.voice([], 9))[0], [])
+        self.assertEqual(lyrics.sung_parts(np.zeros(0, np.float32))[0], [])
+
+    def test_made_up_words_and_loops_go(self):
+        self.assertEqual(self.words(said(" Дякую за перегляд!")), [])
+        self.assertEqual(self.words(said(" Thank you.")), [])
+        self.assertEqual(len(self.words(said(" хочу" + " ми хочу" * 60))), 9)  # four times, and the odd word at the end
+        self.assertEqual(len(self.words(said(" go go go go"))), 4)
+        self.assertEqual(self.words(said(" run and run and burn", each=0.03)), [])
+        self.assertEqual([w["word"] for w in self.words(mock.Mock(text=" п'ять", words=[
+            mock.Mock(start=1, end=1.2, word=" п", probability=1), mock.Mock(start=1.2, end=1.5, word="'ять", probability=1)]))], ["п'ять"])
+
+    def test_the_best_supported_reading_wins(self):
+        good, near, bad = (self.words(said(t, sure=s)) for t, s in ((" one two three four", 0.8), (" one two tree four", 0.8), (" something else altogether here", 0.85)))
+        self.assertEqual(lyrics.best_reading([bad, good, near], (0, 160), [(0, 160)]), good)
+        self.assertEqual(lyrics.best_reading([[], self.words(said(" xyz abc", sure=0.4)), []], (0, 160), [(0, 160)]), [])
+        self.assertEqual(lyrics.best_reading([[], [], []], (0, 160), [(0, 160)]), [])
+
+    def test_a_skipped_line_comes_from_another_reading(self):
+        one = said(" we will stay here now")
+        short, full = self.words(one), self.words(one, said(" we will stay here now", start=3.0, sure=0.75))
+        got = lyrics.best_reading([self.words(said(" we will stay here now", sure=0.99)), short, full], (0, 500), [(0, 200)])
+        self.assertEqual(len(got), 10)
+
+    def test_whole_song(self):
+        class Model:
+            heard = []
+
+            def detect_language(self, audio, **_):
+                return "uk", 0.9, []
+
+            def transcribe(self, audio, language, **_):
+                self.heard.append((len(audio) / lyrics.SR, language))
+                return iter([said(" перший рядок тут.", 0.3), said(" другий рядок там", 1.6)]), None
+
+        steps = []
+        lines, language = lyrics.recognize(Model(), self.voice([(10, 13), (40, 43)], 60), self.voice([(0, 60)], 60), None, steps.append)
+        self.assertEqual((language, len(Model.heard), [ln["text"] for ln in lines]), ("uk", 6, ["перший рядок тут.", "другий рядок там"] * 2))
+        self.assertTrue(all(3 <= sec < 4 and lang == "uk" for sec, lang in Model.heard))
+        self.assertAlmostEqual(lines[2]["start"], 40, delta=0.1)
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(lyrics.recognize(Model(), self.voice([], 9), None), ([], "unknown"))
+
+
+    def test_automatic_model(self):
+        cases = [  # graphics card, large-v3 downloaded, language asked, language heard -> model used
+            (True, True, "auto", "uk", "large-v3"), (True, True, "uk", "en", "large-v3"), (True, True, "auto", "en", "large-v3-turbo"),
+            (True, False, "uk", "uk", "large-v3-turbo"), (False, True, "uk", "uk", "small"),
+        ]
+        voice = self.voice([(1, 3)], 4)
+        for card, there, asked, heard, want in cases:
+            model = mock.Mock(**{"detect_language.return_value": (heard, 1, []), "transcribe.side_effect": lambda *a, **k: (iter([said(" ля ля ля")]), None)})
+            with mock.patch.object(torch.cuda, "is_available", return_value=card), mock.patch.object(pipeline, "whisper_is_downloaded", return_value=there), \
+                    mock.patch.object(lyrics, "load_voice_and_band", return_value=(voice, voice)), mock.patch.object(pipeline, "_whisper", return_value=model) as load:
+                lines, language, used = pipeline.transcribe_lyrics(Path("x"), ["vocals"], "auto", asked)
+            self.assertEqual((used, load.call_args.args[0], language, len(lines)), (want, want, heard if asked == "auto" else asked, 1))
+
+
 class Starts(unittest.TestCase):
     def test_note_starts_move_onto_the_attack(self):
         sr, true = 22050, [0.5 + 0.37 * i for i in range(12)]
@@ -492,6 +577,31 @@ class Projects(unittest.TestCase):
         self.assertEqual((saved["lyrics"], saved["midi_files"]), ([line], ["bass"]))
         self.assertTrue((self.dir / "aaaa" / "midi" / "bass.mid").exists())
 
+    def test_lyrics_are_recognized_again(self):
+        pdir = self.dir / "aaaa"
+        with self.assertRaises(HTTPException) as e:
+            server.api_recognize_lyrics("aaaa", "small", "auto")
+        self.assertEqual(e.exception.status_code, 409)
+        (pdir / "stems").mkdir()
+        (pdir / "stems" / "vocals.wav").touch()
+        meta = pdir / "analysis.json"
+        old = [{"start": 1, "end": 2, "text": "old", "words": []}]
+        meta.write_text(json.dumps({**json.loads(meta.read_text(encoding="utf-8")), "stems": ["vocals"], "lyrics": old, "warnings": ["lyrics_failed"], "bpm": 99}), encoding="utf-8")
+        new = [{"start": 3.0, "end": 4.0, "text": "нове", "words": []}]
+        for found, status, want in (([], "error", old), (new, "done", new)):
+            with mock.patch.object(server, "transcribe_lyrics", return_value=(found, "uk", "large-v3")) as run:
+                job = server.api_recognize_lyrics("aaaa", "medium", "uk")["job_id"]
+                done = threading.Event()
+                server.JOB_QUEUE.submit(done.set)
+                self.assertTrue(done.wait(5))
+            self.assertEqual((server.JOBS.pop(job)["status"], run.call_args.args[2:4]), (status, ("medium", "uk")))
+            saved = json.loads(meta.read_text(encoding="utf-8"))
+            self.assertEqual((saved["lyrics"], saved["bpm"]), (want, 99))
+        self.assertEqual((saved["warnings"], saved["whisper_model"], saved["language"]), ([], "large-v3", "uk"))
+        self.assertIn("нове", (pdir / "lyrics.lrc").read_text(encoding="utf-8"))
+        with self.assertRaises(HTTPException):
+            server.api_recognize_lyrics("aaaa", "../evil", "uk")
+
     def melodic_song(self):
         meta = self.dir / "aaaa" / "analysis.json"
         data = json.loads(meta.read_text(encoding="utf-8"))
@@ -550,7 +660,7 @@ class Projects(unittest.TestCase):
         for keep, bass, edited in ((True, 42, ["bass", "drums"]), (False, 50, [])):
             done = threading.Event()
             with mock.patch.dict(server.JOBS, clear=True), mock.patch.object(server, "retranscribe_project", return_value=fresh):
-                server.api_retranscribe("aaaa", "en", keep)
+                server.api_analyze_again(server.Again(songs=["aaaa"], lyrics=False, keep_edited=keep))
                 server.JOB_QUEUE.submit(done.set)
                 self.assertTrue(done.wait(5))
             saved = json.loads(meta.read_text(encoding="utf-8"))
@@ -558,6 +668,56 @@ class Projects(unittest.TestCase):
             self.assertEqual((saved["edited_parts"], saved["bpm"]), (edited, 90))
             self.assertEqual(saved["drums"].get("kick"), [1.5] if keep else None)
             self.assertEqual((saved["chords"], saved["chords_edited"]), ([chord], True) if keep else ([], False))
+
+    def again(self, songs, **how):
+        """Runs the job to its end and returns it."""
+        with mock.patch.dict(server.JOBS, clear=True):
+            job = server.api_analyze_again(server.Again(songs=songs, **how))["job_id"]
+            done = threading.Event()
+            server.JOB_QUEUE.submit(done.set)
+            self.assertTrue(done.wait(5))
+            return server.JOBS[job]
+
+    def test_analyzing_again_keeps_lyrics_corrected_by_hand(self):
+        pdir = self.dir / "aaaa"
+        (pdir / "stems").mkdir()
+        (pdir / "stems" / "vocals.wav").touch()
+        meta = pdir / "analysis.json"
+        meta.write_text(json.dumps({**json.loads(meta.read_text(encoding="utf-8")), "stems": ["vocals"], "language": "uk", "notes": {}, "drums": {}}), encoding="utf-8")
+        line = {"start": 1, "end": 2, "words": []}
+        lyrics_now = lambda: json.loads(meta.read_text(encoding="utf-8"))["lyrics"]
+        with mock.patch.object(server, "transcribe_lyrics", return_value=([{**line, "text": "new"}], "uk", "large-v3")) as run:
+            self.assertEqual(self.again(["aaaa"], notes=False)["status"], "done")
+            self.assertEqual((lyrics_now()[0]["text"], run.call_args.args[2:4]), ("new", ("auto", "uk")))
+            server.api_update_lyrics("aaaa", server.LyricsUpdate(lyrics=[{**line, "text": "mine"}]))
+            self.again(["aaaa"], notes=False)
+            self.assertEqual((lyrics_now()[0]["text"], run.call_count), ("mine", 1))
+            self.again(["aaaa"], notes=False, keep_edited=False)
+            self.assertEqual(lyrics_now()[0]["text"], "new")
+            self.assertIn("new", (pdir / "lyrics.lrc").read_text(encoding="utf-8"))
+            run.return_value = ([], "uk", "large-v3")
+            self.again(["aaaa"], notes=False)
+            self.assertEqual(lyrics_now()[0]["text"], "new")  # nothing found: the old ones stay
+
+    def test_analyzing_many_songs_goes_on_after_a_failure(self):
+        done = []
+
+        def one(pid, order, progress):
+            progress(0.5, "x")
+            done.append(pid)
+            if pid == "aaaa":
+                raise RuntimeError("boom")
+
+        ids = [p["id"] for p in server.api_list_projects()["projects"]]
+        self.assertGreater(len(ids), 1)
+        with mock.patch.object(server, "_analyze_again", side_effect=one):
+            job = self.again(ids + ids[:1])
+            self.assertEqual((job["status"], sorted(done), job["songs"]), ("done", sorted(ids), ids))
+            self.assertIn("Could not update", job["message"])
+            self.assertEqual(self.again(["aaaa"])["status"], "error")
+        for bad in ({"songs": ["nope"]}, {"songs": ["aaaa"], "notes": False, "lyrics": False}, {"songs": ["../x"]}):
+            with self.assertRaises(HTTPException):
+                server.api_analyze_again(server.Again(**bad))
 
     def test_chord_names_are_checked(self):
         for name in ("C", "A#m7b5", "N.C.", "Gsus4"):

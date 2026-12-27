@@ -4,7 +4,7 @@ StemVision v2 — Local AI Audio Analysis Pipeline
   1. FFmpeg decode (audio or video -> 44.1 kHz stereo WAV)
   2. BS-RoFormer or Demucs (htdemucs_6s / htdemucs) -> 6 or 4 studio-quality stems
   3. Basic Pitch (ONNX) -> polyphonic notes & MIDI for Guitar, Bass, Piano, Vocals
-  4. Faster-Whisper -> word-level & line-level karaoke lyrics from clean vocals
+  4. Faster-Whisper -> word-level & line-level karaoke lyrics, phrase by phrase
   5. Clean-stem Drum Transcription (Kick/Snare/Toms/Hi-Hat/Ride/Crash) + Chords + BPM + Key
 """
 
@@ -639,86 +639,66 @@ def transcribe_stem_notes(
 
 
 # =============================================================================
-# STAGE 4: FASTER-WHISPER AUTOMATIC WORD-LEVEL LYRICS FROM CLEAN VOCALS
+# STAGE 4: LYRICS WITH FASTER-WHISPER (see lyrics.py)
 # =============================================================================
 _WHISPER_CACHE = {}
 
-def transcribe_lyrics_whisper(
-    vocals_wav: Path,
-    lrc_out: Path,
-    model_size: str = "small",
+def _whisper(size: str, device: str):
+    """The loaded model. Only one is kept: two large ones would not fit every graphics card."""
+    from faster_whisper import WhisperModel
+
+    if (size, device) not in _WHISPER_CACHE:
+        _WHISPER_CACHE.clear()
+        _WHISPER_CACHE[size, device] = WhisperModel(
+            size, device=device, compute_type="float16" if device == "cuda" else "int8",
+            download_root=str(MODELS_CACHE / "whisper"),
+        )
+    return _WHISPER_CACHE[size, device]
+
+
+def whisper_is_downloaded(size: str) -> bool:
+    return any((MODELS_CACHE / "whisper").glob(f"models--*--faster-whisper-{size}/snapshots/*/model.bin"))
+
+
+def transcribe_lyrics(
+    project_dir: Path,
+    stem_names: List[str],
+    model_size: str = "auto",
     language: Optional[str] = None,
     use_gpu: bool = True,
-) -> Tuple[List[Dict], str]:
-    from faster_whisper import WhisperModel
+    progress: Callable[[float], None] = lambda done: None,
+) -> Tuple[List[Dict], str, str]:
+    """
+    Lines of the song, their language and the model used, from the saved stems. progress(0..1) may raise to stop.
+    "auto" is large-v3-turbo, or small without a graphics card. For Ukrainian it is large-v3, which hears it
+    clearly better, if that is downloaded already. In English the two are equal and turbo is twice as fast.
+    """
     import torch
+    import lyrics
 
-    lang_arg = None if (not language or language == "auto") else language
-    want_cuda = use_gpu and torch.cuda.is_available()
+    asked = None if (not language or language == "auto") else language
+    voice, band = lyrics.load_voice_and_band(stem_names, lambda name: stem_file(project_dir / "stems", name))
 
-    def _load_whisper(dev: str):
-        key = (model_size, dev)
-        if key not in _WHISPER_CACHE:
-            ctype = "float16" if dev == "cuda" else "int8"
-            _WHISPER_CACHE[key] = WhisperModel(
-                model_size,
-                device=dev,
-                compute_type=ctype,
-                download_root=str(MODELS_CACHE / "whisper"),
-            )
-        return _WHISPER_CACHE[key]
-
-    def _run_model(model):
-        import librosa
-        # Load 16 kHz mono float32 numpy array directly (bypasses PyAV metadata_errors incompatibility)
-        vox_16k, _ = librosa.load(str(vocals_wav), sr=16000, mono=True)
-        vox_16k = np.asarray(vox_16k, dtype=np.float32)
-        segments, info = model.transcribe(
-            vox_16k,
-            language=lang_arg,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 350},
-            condition_on_previous_text=False,
+    def _run(device: str):
+        size, sung_in = model_size, asked
+        if size == "auto":
+            size = "large-v3-turbo" if device == "cuda" else "small"
+            if device == "cuda" and whisper_is_downloaded("large-v3"):
+                sung_in = sung_in or lyrics.detect_language(_whisper(size, device), voice)
+                if sung_in == "uk":
+                    size = "large-v3"
+        lines, sung_in = lyrics.recognize(
+            _whisper(size, device), voice, band, sung_in, progress, readings=3 if device == "cuda" else 1
         )
-        lines = []
-        for seg in segments:
-            txt = seg.text.strip()
-            if not txt:
-                continue
-            words = []
-            if seg.words:
-                for w in seg.words:
-                    wt = w.word.strip()
-                    if wt:
-                        words.append({
-                            "start": round(float(w.start), 3),
-                            "end": round(float(w.end), 3),
-                            "word": wt,
-                        })
-            lines.append({
-                "start": round(float(seg.start), 3),
-                "end": round(float(seg.end), 3),
-                "text": txt,
-                "words": words,
-            })
-        return lines, getattr(info, "language", "unknown")
+        return lines, sung_in, size
 
     # Try GPU first; if CTranslate2 lacks a CUDA DLL on Windows, seamlessly fall back to CPU int8
-    if want_cuda:
+    if use_gpu and torch.cuda.is_available():
         try:
-            model = _load_whisper("cuda")
-            lines, detected_lang = _run_model(model)
-        except Exception as e:
+            return _run("cuda")
+        except (RuntimeError, ValueError) as e:
             print(f"[Whisper CUDA fallback -> CPU int8]: {e}")
-            model = _load_whisper("cpu")
-            lines, detected_lang = _run_model(model)
-    else:
-        model = _load_whisper("cpu")
-        lines, detected_lang = _run_model(model)
-
-    lrc_out.write_text(format_lrc(lines), encoding="utf-8")
-    return lines, detected_lang
+    return _run("cpu")
 
 
 # =============================================================================
@@ -1241,7 +1221,7 @@ def run_full_pipeline(
     project_dir: Path,
     original_filename: str,
     demucs_model: str = "htdemucs_6s",
-    whisper_model: str = "small",
+    whisper_model: str = "auto",
     language: str = "auto",
     use_gpu: bool = True,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -1269,22 +1249,19 @@ def run_full_pipeline(
     )
 
     # 4. Faster-Whisper word-level lyrics on clean isolated vocals
-    if progress_cb:
-        progress_cb(
-            76,
-            f"Faster-Whisper ({whisper_model}): розпізнавання слів із чистого вокалу..."
-            if uk else f"Faster-Whisper ({whisper_model}): transcribing lyrics from isolated vocals..."
-        )
+    def _lyrics_progress(done: float):
+        if progress_cb:
+            progress_cb(76 + 14 * done, "Розпізнавання тексту пісні..." if uk else "Recognizing the lyrics...")
+
+    _lyrics_progress(0)
     warnings: List[str] = []
     try:
-        lyrics, detected_lang = transcribe_lyrics_whisper(
-            stem_file(stems_dir, "vocals"),
-            project_dir / "lyrics.lrc",
-            model_size=whisper_model,
-            language=language,
-            use_gpu=use_gpu,
+        lyrics, detected_lang, whisper_model = transcribe_lyrics(
+            project_dir, stem_names, whisper_model, language, use_gpu, _lyrics_progress
         )
+        (project_dir / "lyrics.lrc").write_text(format_lrc(lyrics), encoding="utf-8")
     except Exception as e:
+        _lyrics_progress(1)  # raises when the user cancelled
         # E.g. the model is not downloaded yet and the PC is offline. Keep the finished stems and notes.
         print(f"[Whisper failed, continuing without lyrics]: {e}")
         lyrics, detected_lang = [], "unknown"
